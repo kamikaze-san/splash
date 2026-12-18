@@ -1905,6 +1905,7 @@ void testLoopResAdapter(const std::filesystem::path &fixtures) {
            {R"("loopres_exit_attn": true)", R"("loopres_exit_attn": false)", "must be true"},
            {R"("per_pass_lora": false)", R"("per_pass_lora": true)", "must be false"},
            {R"("loopres_query_rank": 128)", R"("loopres_query_rank": 7)", "whole group of the float kernels' 8"},
+           {R"("loopres_query_rank": 128)", R"("loopres_query_rank": 264)", "at most the route kernels'"},
            {R"("loopres_num_heads": 8)", R"("loopres_num_heads": 16)", "splits no route kernel"},
            {R"("loopres_window": 2)", R"("loopres_window": 3)", "must be under its max_loops"},
            {R"("lora_rank": 0)", R"("lora_rank": 16)", "lora_rank mismatch"},

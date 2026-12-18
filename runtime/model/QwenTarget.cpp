@@ -712,50 +712,66 @@ private:
     return (index - loop.first - loop.loopLayers()) / period;
   }
   // The router's steps before application `index`'s layer work. The bank
-  // holds a step's rows a slot; the insert copies the residual rows whole,
-  // and the route replaces them with the site's mixture, which the layer's
-  // rows then read. The query the route mixes by is the site's projections
-  // of the residual entering it, which the bank holds: the slot its table
-  // names last.
+  // holds a step's rows a slot; a route fills the slot its site's table
+  // names last with the entering residual before it replaces that residual
+  // with the site's mixture, which the layer's rows then read. The query
+  // the route mixes by is the site's projections of that residual: a step
+  // of few rows folds the whole chain into the route kernel (one dispatch a
+  // site), a wider one dispatches its projections' GEMMs apart and its
+  // routes read the query rows they wrote.
   void addLoopRes(PrefillStep &step, uint32_t index) const {
     const uint64_t rowBytes = uint64_t{step.rows} * geometry_.hiddenSize * sizeof(uint16_t);
-    if (const std::optional<uint32_t> slot = bankSlot(index))
+    const std::optional<uint32_t> slot = bankSlot(index);
+    const std::optional<uint32_t> site = routeSite(index);
+    // The bank's insert no route runs: the prelude's, and the first pass's
+    // superblocks' (the second pass's routes read them).
+    if (slot && !site)
       ops::RowCopy::add(step.graph, step.buffers.hidden[index & 1], {0, geometry_.hiddenSize, 0},
                         backend_.view(step.scratch.bank, *slot * rowBytes, rowBytes),
                         {0, geometry_.hiddenSize, 0}, step.rows, geometry_.hiddenSize);
-    const std::optional<uint32_t> site = routeSite(index);
     if (!site) return;
     const LoopResWeights &adapter = *weights_.loop;
     const LoopResSources &table = adapter.sites[*site];
+    // The site's current slot is the one the entering residual fills, which
+    // the route writes into the bank before it reads the bank.
+    if (!slot || *slot != table.current())
+      throw std::invalid_argument("a LoopRes site's current slot is not the one its step fills");
     const LoopResScratch &h = step.scratch;
     const QwenTargetPrefillBuffers &b = step.buffers;
     const uint32_t hidden = geometry_.hiddenSize, rows = step.rows, rank = adapter.plan.rank;
+    const bool fold = rows <= ops::kLoopResFoldRows;
     const auto segment = [](const ops::Projection &projection) -> const ops::QuantizedSegment & {
       return projection.blocks().segments.front();
     };
     // The query: the site's down projection of the entering residual's
     // Gemma norm, the silu of its low-rank rows, and its up projection,
-    // which the route adds the site's w_pseudo row to.
-    ops::Normalization::addRms(step.graph, backend_.view(h.bank, table.current() * rowBytes, rowBytes),
-                               adapter.queryNorm, b.normalized, hidden, rows);
-    const ops::Linear &linear = this->linear(step);
-    ops::addGgufFloat(step.graph, b.normalized, segment(adapter.queryDown[*site]), h.low, rows, rank, 0,
-                      ops::FloatOutput::BFloat16,
-                      linear.ggufFloatTile(rows, rank, segment(adapter.queryDown[*site]).formatId));
-    ops::LoopRes::addSilu(step.graph, h.low, rows, rank);
-    ops::addGgufFloat(step.graph, h.low, segment(adapter.queryUp[*site]), h.query, rows, hidden, 0,
-                      ops::FloatOutput::Float32,
-                      linear.ggufFloatTile(rows, hidden, segment(adapter.queryUp[*site]).formatId));
+    // which the route adds the site's w_pseudo row to. The chain reads the
+    // residual itself -- the value its bank slot holds, whose bits the
+    // route's insert copies -- and runs apart only where a step's rows are
+    // too many for the route's folded chain.
+    if (!fold) {
+      ops::Normalization::addRms(step.graph, b.hidden[index & 1], adapter.queryNorm, b.normalized, hidden, rows);
+      const ops::Linear &linear = this->linear(step);
+      ops::addGgufFloat(step.graph, b.normalized, segment(adapter.queryDown[*site]), h.low, rows, rank, 0,
+                        ops::FloatOutput::BFloat16,
+                        linear.ggufFloatTile(rows, rank, segment(adapter.queryDown[*site]).formatId));
+      ops::LoopRes::addSilu(step.graph, h.low, rows, rank);
+      ops::addGgufFloat(step.graph, h.low, segment(adapter.queryUp[*site]), h.query, rows, hidden, 0,
+                        ops::FloatOutput::Float32,
+                        linear.ggufFloatTile(rows, hidden, segment(adapter.queryUp[*site]).formatId));
+    }
     ops::LoopRes::addRoute(step.graph,
                            {.residual = b.hidden[index & 1], .bank = h.bank, .query = h.query,
                             .pseudo = adapter.pseudo, .keyNorm = adapter.keyNorm.buffer, .kLoop = adapter.kLoop,
                             .relBias = adapter.relBias,
                             .sources = backend_.view(sources_,
                                                     *site * kLoopResMaximumSources * sizeof(LoopResSource),
-                                                    table.count * sizeof(LoopResSource))},
+                                                    table.count * sizeof(LoopResSource)),
+                            .queryNorm = adapter.queryNorm.buffer, .down = segment(adapter.queryDown[*site]).plane0,
+                            .up = segment(adapter.queryUp[*site]).plane0, .insert = *slot, .fold = fold},
                            {.hidden = hidden, .heads = adapter.plan.heads, .kLoopRows = adapter.plan.keys,
                             .keyRows = adapter.plan.keyRows, .slots = loopResBankSlots(weights_.layout),
-                            .sites = uint32_t(adapter.sites.size())},
+                            .sites = uint32_t(adapter.sites.size()), .rank = rank},
                            rows, *site);
   }
   // A layer whose output work runs on read rows alone (planOutputRows) ends

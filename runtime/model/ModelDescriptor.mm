@@ -1593,9 +1593,10 @@ ModelDescriptor withLoopResAdapter(ModelDescriptor model, const std::filesystem:
     // The router's query's low rank: a whole group of the float kernels' 8,
     // which its projections' shapes and its steps' scratch follow.
     const uint32_t rank = requireWhole(manifest[@"loopres_query_rank"], "loopres adapter loopres_query_rank");
-    if (!rank || rank % 8)
+    if (!rank || rank % 8 || rank > LOOP_RES_MAXIMUM_RANK)
       throw std::invalid_argument("the loopres adapter's loopres_query_rank must be a whole group of "
-                                  "the float kernels' 8, not " + std::to_string(rank));
+                                  "the float kernels' 8 and at most the route kernels' " +
+                                  std::to_string(LOOP_RES_MAXIMUM_RANK) + " rows, not " + std::to_string(rank));
     // The heads its routes mix over, of a route kernel this release compiled:
     // each a simdgroup of the route's threadgroup, of the target's hidden
     // size split among them.
