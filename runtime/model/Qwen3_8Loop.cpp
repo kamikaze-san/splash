@@ -62,6 +62,8 @@ std::vector<LoopResSources> loopResSources(const Qwen3_8Layout &layout) {
   return tables;
 }
 
+uint32_t loopResBankSlots(const Qwen3_8Layout &layout) { return loopResSpan(layout).bankSlots; }
+
 namespace {
 
 // Plans loop/adapter.bin from the release's tensors: each read once, in the

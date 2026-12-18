@@ -3,15 +3,18 @@
 #include "model/Flint.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
+#include "model/Qwen3_8LoopSteps.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Embedding.hpp"
+#include "ops/LoopRes.hpp"
 #include "ops/LogitFinish.hpp"
 #include "ops/Normalization.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -602,17 +605,22 @@ private:
 // The dense Qwen3.8-27B target, whose layout a LoopRes adapter loops
 // (model/Qwen3_8Loop.hpp): each of its applications runs the weight layer
 // its loop names, with its own KV and state, the layers before and after the
-// loop as they are. Its router runs between the applications (addLoopRes,
-// kernels/shared/loopres.metal).
+// loop as they are. Its router runs between the applications (addLoopRes):
+// every superblock's output into its bank slot, and at the entry of each
+// superblock of the pass after the first, and the loop's exit, the route
+// that replaces the residual entering it (kernels/shared/loopres.metal).
 class Qwen3_8LoopTarget final : public QwenTarget {
 public:
   Qwen3_8LoopTarget(const Qwen3_8Weights &weights, const QwenTargetGeometry &geometry,
-                    metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
-      : QwenTarget(weights, geometry, backend, operators), weights_(weights) {
+                    metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
+                    uint32_t prefillChunks)
+      : QwenTarget(weights, geometry, backend, operators), weights_(weights),
+        steps_(weights.layout, geometry_, backend, prefillChunks) {
     static_assert(Qwen3_8Layout{}.relativeAttention().empty(),
                   "the layout states the attention its target's layers run");
     const LayerLoop loop = weights_.layout.loop();
-    if (weights_.layers.size() != loop.weightLayers || weights_.loop.has_value() != weights_.layout.looped())
+    if (weights_.layers.size() != loop.weightLayers || !weights_.loop.has_value() ||
+        !weights_.loop->plan.sites || weights_.loop->sites.size() != weights_.loop->plan.sites)
       throw std::invalid_argument("Qwen3.8-27B weights do not match their layout's loop");
     for (uint32_t application = 0; application < loop.applications(); ++application)
       applications_.push_back(&weights_.layers[loop.weightLayer(application)]);
@@ -624,13 +632,35 @@ public:
     // Its layers' outputs, which their loop captures, and its stored token
     // rows (addDraftEmbedding).
     requireDraftRows(false, false);
+    // The sites' source tables, which the route kernel reads: a site's row
+    // of the bank's bound, the rest padding (a site's sources its row's
+    // head, which the kernel's view names).
+    std::vector<LoopResSource> sources(weights_.loop->sites.size() * kLoopResMaximumSources);
+    for (uint32_t site = 0; site < weights_.loop->sites.size(); ++site) {
+      const LoopResSources &table = weights_.loop->sites[site];
+      for (uint32_t source = 0; source < table.count; ++source)
+        sources[uint64_t{site} * kLoopResMaximumSources + source] = {
+            table.slots[source], table.keys[source], table.biases[source]};
+    }
+    sources_ = backend.allocateBuffer(sources.size() * sizeof(LoopResSource),
+                                      metal::BufferStorage::Shared, "qwen3-8-loop-sources");
+    std::memcpy(sources_.contents(), sources.data(), sources.size() * sizeof(LoopResSource));
+  }
+
+  [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override {
+    return steps_.allocatedBytes();
   }
 
   std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
                                              const kv::PageStorage &kv, SpilledKvReads &spilled,
                                              QwenPrefillLayers layers, ops::AneFfn *aneFfn) override {
-    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn);
-    for (PrefillStep &step : steps) planAttention(step);
+    std::vector<PrefillStep> steps = prefillSteps<PrefillStep>(graph, chunks, kv, spilled, layers, aneFfn);
+    for (uint32_t index = 0; index < steps.size(); ++index) {
+      PrefillStep &step = steps[index];
+      planAttention(step);
+      step.scratch =
+          step.decode ? steps_.verifyScratch(decodeStorageRows(geometry_.lanes)) : steps_.prefillScratch(index);
+    }
     return addPrefillLayers(std::span(steps), *this, layers);
   }
 
@@ -641,12 +671,92 @@ public:
   }
 
 private:
+  // A step's family state: the shared one and the router's scratch, a
+  // prefill chunk's own bank or a decode step's.
+  struct PrefillStep : QwenTarget::PrefillStep {
+    LoopResScratch scratch{};
+  };
+
   // The shared prefill's layer loop runs the target's (QwenTarget::addPrefillLayers).
   friend class QwenTarget;
 
   void addPrefillBegin(PrefillStep &) const {}
   [[nodiscard]] bool attends(uint32_t index) const {
     return std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
+  }
+  // The bank slot the residual the application before `index` left fills,
+  // none where none does: the prelude's output at the loop's first layer,
+  // and every superblock's output of every pass at its end.
+  [[nodiscard]] std::optional<uint32_t> bankSlot(uint32_t index) const {
+    const LayerLoop loop = weights_.layout.loop();
+    const uint32_t period = weights_.layout.fullAttentionPeriod;
+    if (index == loop.first) return 0;
+    if (index <= loop.first || index > loop.first + loop.passes * loop.loopLayers() ||
+        (index - loop.first) % period)
+      return {};
+    const uint32_t pass = loop.pass(index - 1);
+    const uint32_t block = (index - 1 - loop.first - pass * loop.loopLayers()) / period;
+    return 1 + pass * (loop.loopLayers() / period) + block;
+  }
+  // The site whose route replaces the residual entering `index`, none where
+  // no route runs: the entry of each superblock of the pass after the first,
+  // and the loop's exit before the coda, which the two passes the engine
+  // serves route at the last pass alone (model/ModelDescriptor.mm).
+  [[nodiscard]] std::optional<uint32_t> routeSite(uint32_t index) const {
+    const LayerLoop loop = weights_.layout.loop();
+    const uint32_t period = weights_.layout.fullAttentionPeriod;
+    if (index < loop.first + loop.loopLayers() || (index - loop.first - loop.loopLayers()) % period)
+      return {};
+    if (index == loop.first + loop.passes * loop.loopLayers()) return loop.loopLayers() / period;
+    if (index > loop.first + loop.passes * loop.loopLayers()) return {};
+    return (index - loop.first - loop.loopLayers()) / period;
+  }
+  // The router's steps before application `index`'s layer work. The bank
+  // holds a step's rows a slot; the insert copies the residual rows whole,
+  // and the route replaces them with the site's mixture, which the layer's
+  // rows then read. The query the route mixes by is the site's projections
+  // of the residual entering it, which the bank holds: the slot its table
+  // names last.
+  void addLoopRes(PrefillStep &step, uint32_t index) const {
+    const uint64_t rowBytes = uint64_t{step.rows} * geometry_.hiddenSize * sizeof(uint16_t);
+    if (const std::optional<uint32_t> slot = bankSlot(index))
+      ops::RowCopy::add(step.graph, step.buffers.hidden[index & 1], {0, geometry_.hiddenSize, 0},
+                        backend_.view(step.scratch.bank, *slot * rowBytes, rowBytes),
+                        {0, geometry_.hiddenSize, 0}, step.rows, geometry_.hiddenSize);
+    const std::optional<uint32_t> site = routeSite(index);
+    if (!site) return;
+    const LoopResWeights &adapter = *weights_.loop;
+    const LoopResSources &table = adapter.sites[*site];
+    const LoopResScratch &h = step.scratch;
+    const QwenTargetPrefillBuffers &b = step.buffers;
+    const uint32_t hidden = geometry_.hiddenSize, rows = step.rows, rank = kLoopResQueryRank;
+    const auto segment = [](const ops::Projection &projection) -> const ops::QuantizedSegment & {
+      return projection.blocks().segments.front();
+    };
+    // The query: the site's down projection of the entering residual's
+    // Gemma norm, the silu of its low-rank rows, and its up projection,
+    // which the route adds the site's w_pseudo row to.
+    ops::Normalization::addRms(step.graph, backend_.view(h.bank, table.current() * rowBytes, rowBytes),
+                               adapter.queryNorm, b.normalized, hidden, rows);
+    const ops::Linear &linear = this->linear(step);
+    ops::addGgufFloat(step.graph, b.normalized, segment(adapter.queryDown[*site]), h.low, rows, rank, 0,
+                      ops::FloatOutput::BFloat16,
+                      linear.ggufFloatTile(rows, rank, segment(adapter.queryDown[*site]).formatId));
+    ops::LoopRes::addSilu(step.graph, h.low, rows, rank);
+    ops::addGgufFloat(step.graph, h.low, segment(adapter.queryUp[*site]), h.query, rows, hidden, 0,
+                      ops::FloatOutput::Float32,
+                      linear.ggufFloatTile(rows, hidden, segment(adapter.queryUp[*site]).formatId));
+    ops::LoopRes::addRoute(step.graph,
+                           {.residual = b.hidden[index & 1], .bank = h.bank, .query = h.query,
+                            .pseudo = adapter.pseudo, .keyNorm = adapter.keyNorm.buffer, .kLoop = adapter.kLoop,
+                            .relBias = adapter.relBias,
+                            .sources = backend_.view(sources_,
+                                                    *site * kLoopResMaximumSources * sizeof(LoopResSource),
+                                                    table.count * sizeof(LoopResSource))},
+                           {.hidden = hidden, .heads = adapter.plan.heads, .keyRows = adapter.plan.keyRows,
+                            .slots = loopResBankSlots(weights_.layout),
+                            .sites = uint32_t(adapter.sites.size())},
+                           rows, *site);
   }
   // A layer whose output work runs on read rows alone (planOutputRows) ends
   // them over its input's first rows, which its mixer has read, and
@@ -655,6 +765,7 @@ private:
     const Qwen3_8LayerWeights &layer = *applications_[index];
     const QwenTargetPrefillBuffers &b = step.buffers;
     const metal::MetalBuffer input = b.hidden[index & 1];
+    addLoopRes(step, index);
     planOutputRows(step, index);
     const metal::MetalBuffer residual = std::visit(
         [&](const auto &mixer) {
@@ -687,6 +798,8 @@ private:
   }
 
   const Qwen3_8Weights &weights_;
+  Qwen3_8LoopSteps steps_;
+  metal::MetalBuffer sources_;
   std::vector<const Qwen3_8LayerWeights *> applications_;
 };
 
@@ -706,15 +819,15 @@ template std::unique_ptr<QwenTarget> makeQwenTarget(const FlintWeights &, const 
 
 std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &weights, const QwenTargetGeometry &geometry,
                                            metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
-                                           uint32_t) {
+                                           uint32_t prefillChunks) {
   if (!weights.layout.looped())
     return std::make_unique<Qwen3_5Target<Qwen3_8Layout, Qwen3_8LayerWeights>>(weights, geometry, backend, operators);
-  return std::make_unique<Qwen3_8LoopTarget>(weights, geometry, backend, operators);
+  return std::make_unique<Qwen3_8LoopTarget>(weights, geometry, backend, operators, prefillChunks);
 }
 
-QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen3_8Layout &, const QwenTargetGeometry &, uint32_t,
-                                               uint64_t) {
-  return {};
+QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen3_8Layout &layout, const QwenTargetGeometry &geometry,
+                                               uint32_t prefillChunks, uint64_t) {
+  return Qwen3_8LoopSteps::scratchBytes(layout, geometry, prefillChunks);
 }
 
 } // namespace splash::model

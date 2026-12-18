@@ -21,6 +21,7 @@
 // loop/adapter.bin.
 
 #include "metal/MetalBackend.hpp"
+#include "metal/abi/LoopRes.h"
 #include "model/GgufImage.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
@@ -46,8 +47,12 @@ inline constexpr std::string_view kLoopResWeights = "adapter.safetensors";
 // The router's query's low rank, a whole group of the float kernels' 8.
 inline constexpr uint32_t kLoopResQueryRank = 128;
 // The most sources a site reads: the prelude, the pass before's superblocks
-// and this pass's own, of the loops the engine serves (two passes).
+// and this pass's own, of the loops the engine serves (two passes), the
+// bound the route kernel's logits scratch takes
+// (metal/abi/LoopRes.h's LOOP_RES_MAXIMUM_SOURCES).
 inline constexpr uint32_t kLoopResMaximumSources = 1 + 2 * (64 / 4);
+static_assert(kLoopResMaximumSources == LOOP_RES_MAXIMUM_SOURCES,
+              "the bank's bound is the route kernel's");
 
 // One site's sources in mixture order (the prelude, the pass before's
 // superblocks, this pass's earlier superblocks; the current residual last):
@@ -122,5 +127,8 @@ private:
 // The sites' source tables of a loop of `layout` (LoopResWeights::sites):
 // each site's sources in mixture order, the current residual last.
 [[nodiscard]] std::vector<LoopResSources> loopResSources(const Qwen3_8Layout &layout);
+// The bank's slots of a loop of `layout`, which its sites' sources read: the
+// prelude's output and every pass's superblocks' output.
+[[nodiscard]] uint32_t loopResBankSlots(const Qwen3_8Layout &layout);
 
 } // namespace splash::model
