@@ -56,8 +56,6 @@ void LoopRes::addRoute(metal::CommandGraph &graph, LoopResRoute route, LoopResSh
     throw std::invalid_argument("a LoopRes site reads no sources or more than its bank holds");
   if (route.insert != LOOP_RES_NO_SLOT && route.insert >= shape.slots)
     throw std::invalid_argument("a LoopRes route fills a bank slot it does not hold");
-  if (route.fold && !shape.rank)
-    throw std::invalid_argument("a folded LoopRes route names no query rank");
   // The bank's slots sit a step's rows apart; the route kernel takes the
   // stride in values with its parameters.
   const uint64_t bankStride = uint64_t{rows} * shape.hidden;
@@ -72,23 +70,14 @@ void LoopRes::addRoute(metal::CommandGraph &graph, LoopResRoute route, LoopResSh
   requireBytes(route.kLoop, float32Bytes(shape.kLoopRows, shape.hidden), "LoopRes k_loop");
   requireBytes(route.relBias, float32Bytes(uint64_t{shape.sites} * shape.heads * shape.keyRows, 1),
                "LoopRes rel_bias");
-  if (route.fold) {
-    requireBytes(route.queryNorm, float32Bytes(1, shape.hidden), "LoopRes query norm");
-    requireBytes(route.down, float32Bytes(shape.rank, shape.hidden), "LoopRes query down");
-    requireBytes(route.up, float32Bytes(shape.hidden, shape.rank), "LoopRes query up");
-  }
   const LoopResRouteParams params{rows,          sources,               site,
                                   shape.hidden,  shape.heads,           headDimension,
                                   shape.keyRows, uint32_t(bankStride),  scale,
-                                  shape.rank,    route.insert,          route.fold ? 1u : 0u};
-  // A route that reads its query binds no chain weights, but its kernel
-  // holds a binding a slot: the query's rows stand in, unread.
-  metal::MetalBuffer queryNorm = route.fold ? route.queryNorm : route.query,
-                     down = route.fold ? route.down : route.query, up = route.fold ? route.up : route.query;
+                                  route.insert};
   graph.add(std::move(kernel),
             {std::move(route.residual), std::move(route.bank), std::move(route.query), std::move(route.pseudo),
              std::move(route.keyNorm), std::move(route.kLoop), std::move(route.relBias),
-             std::move(route.sources), std::move(queryNorm), std::move(down), std::move(up)},
+             std::move(route.sources)},
             params, {rows, 1, 1}, {kThreads, 1, 1});
 }
 

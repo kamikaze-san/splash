@@ -720,10 +720,11 @@ private:
   // holds a step's rows a slot; a route fills the slot its site's table
   // names last with the entering residual before it replaces that residual
   // with the site's mixture, which the layer's rows then read. The query
-  // the route mixes by is the site's projections of that residual: a step
-  // of few rows folds the whole chain into the route kernel (one dispatch a
-  // site), a wider one dispatches its projections' GEMMs apart and its
-  // routes read the query rows they wrote.
+  // the route mixes by is the site's projections of that residual, which
+  // the chain dispatches apart at every width: its projections' GEMM tiles
+  // read the site's weights once whatever a step's rows, where a route that
+  // folded the chain into itself would re-read them a row a threadgroup,
+  // and its routes read the query rows it wrote.
   void addLoopRes(PrefillStep &step, uint32_t index) const {
     const uint64_t rowBytes = uint64_t{step.rows} * geometry_.hiddenSize * sizeof(uint16_t);
     const std::optional<uint32_t> slot = bankSlot(index);
@@ -744,7 +745,6 @@ private:
     const LoopResScratch &h = step.scratch;
     const QwenTargetPrefillBuffers &b = step.buffers;
     const uint32_t hidden = geometry_.hiddenSize, rows = step.rows, rank = adapter.plan.rank;
-    const bool fold = rows <= ops::kLoopResFoldRows;
     const auto segment = [](const ops::Projection &projection) -> const ops::QuantizedSegment & {
       return projection.blocks().segments.front();
     };
@@ -752,19 +752,16 @@ private:
     // Gemma norm, the silu of its low-rank rows, and its up projection,
     // which the route adds the site's w_pseudo row to. The chain reads the
     // residual itself -- the value its bank slot holds, whose bits the
-    // route's insert copies -- and runs apart only where a step's rows are
-    // too many for the route's folded chain.
-    if (!fold) {
-      ops::Normalization::addRms(step.graph, b.hidden[index & 1], adapter.queryNorm, b.normalized, hidden, rows);
-      const ops::Linear &linear = this->linear(step);
-      ops::addGgufFloat(step.graph, b.normalized, segment(adapter.queryDown[*site]), h.low, rows, rank, 0,
-                        ops::FloatOutput::BFloat16,
-                        linear.ggufFloatTile(rows, rank, segment(adapter.queryDown[*site]).formatId));
-      ops::LoopRes::addSilu(step.graph, h.low, rows, rank);
-      ops::addGgufFloat(step.graph, h.low, segment(adapter.queryUp[*site]), h.query, rows, hidden, 0,
-                        ops::FloatOutput::Float32,
-                        linear.ggufFloatTile(rows, hidden, segment(adapter.queryUp[*site]).formatId));
-    }
+    // route's insert copies.
+    ops::Normalization::addRms(step.graph, b.hidden[index & 1], adapter.queryNorm, b.normalized, hidden, rows);
+    const ops::Linear &linear = this->linear(step);
+    ops::addGgufFloat(step.graph, b.normalized, segment(adapter.queryDown[*site]), h.low, rows, rank, 0,
+                      ops::FloatOutput::BFloat16,
+                      linear.ggufFloatTile(rows, rank, segment(adapter.queryDown[*site]).formatId));
+    ops::LoopRes::addSilu(step.graph, h.low, rows, rank);
+    ops::addGgufFloat(step.graph, h.low, segment(adapter.queryUp[*site]), h.query, rows, hidden, 0,
+                      ops::FloatOutput::Float32,
+                      linear.ggufFloatTile(rows, hidden, segment(adapter.queryUp[*site]).formatId));
     ops::LoopRes::addRoute(step.graph,
                            {.residual = b.hidden[index & 1], .bank = h.bank, .query = h.query,
                             .pseudo = adapter.pseudo, .keyNorm = adapter.keyNorm.buffer, .kLoop = adapter.kLoop,
@@ -772,8 +769,7 @@ private:
                             .sources = backend_.view(sources_,
                                                     *site * kLoopResMaximumSources * sizeof(LoopResSource),
                                                     table.count * sizeof(LoopResSource)),
-                            .queryNorm = adapter.queryNorm.buffer, .down = segment(adapter.queryDown[*site]).plane0,
-                            .up = segment(adapter.queryUp[*site]).plane0, .insert = *slot, .fold = fold},
+                            .insert = *slot},
                            {.hidden = hidden, .heads = adapter.plan.heads, .kLoopRows = adapter.plan.keys,
                             .keyRows = adapter.plan.keyRows, .slots = loopResBankSlots(weights_.layout),
                             .sites = uint32_t(adapter.sites.size()), .rank = rank},

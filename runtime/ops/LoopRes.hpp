@@ -5,11 +5,13 @@
 // site, which replaces the residual rows entering it with its per-head
 // softmax mixture of the bank's slots. A looped dense Qwen3.8 target runs
 // them (model/QwenTarget.cpp) on the weights a LoopRes adapter loaded
-// (model/Qwen3_8Loop.hpp). A route of a step of few rows folds the query
-// chain and the bank's insert into itself (the pattern of Qwen4's lowInDown
-// epilogue: a step folded into the kernel that reads it), one dispatch a
-// site; a wider step dispatches the chain apart and its routes read the
-// query rows it wrote.
+// (model/Qwen3_8Loop.hpp). The query chain (the residual's Gemma norm, its
+// down projection, the silu of those rows and the up projection) dispatches
+// apart through the float kernels at every width -- their tiles read a
+// site's projection weights once whatever a step's rows, where a route that
+// folded the chain into itself would re-read them a row a threadgroup -- and
+// the routes read the query rows it wrote, filling the bank slot their
+// tables name last before they read the bank.
 
 #include "metal/CommandGraph.hpp"
 #include "metal/abi/LoopRes.h"
@@ -19,26 +21,16 @@
 
 namespace splash::ops {
 
-// The most rows a step runs for its routes to fold their query chain into
-// the route kernel: a decode step's rows, whose sites' projection weights
-// the routes re-read stay in cache. Above them a step's chain dispatches its
-// projections' GEMMs wide (a prefill chunk's rows).
-inline constexpr uint32_t kLoopResFoldRows = 32;
-
 // The buffers the route of one site binds: the residual rows it replaces,
 // the bank's slots, the query's low-rank rows (the site's up projection's
 // output), the adapter's w_pseudo rows (a site's each), its key norm (the
-// bank's Gemma 1 + w), its k_loop rows, its rel_bias, the site's sources,
-// and the query chain a folded route runs itself: the residual's Gemma norm
-// (1 + w) and the site's down and up projection rows.
+// bank's Gemma 1 + w), its k_loop rows, its rel_bias, and the site's
+// sources.
 struct LoopResRoute final {
   metal::MetalBuffer residual, bank, query, pseudo, keyNorm, kLoop, relBias, sources;
-  metal::MetalBuffer queryNorm, down, up;
   // The bank slot the entering residual fills before the route reads it
-  // (LOOP_RES_NO_SLOT: it is filled already), and whether the route computes
-  // its query from the chain (fold) or reads the rows the chain wrote.
+  // (LOOP_RES_NO_SLOT: it is filled already).
   uint32_t insert = LOOP_RES_NO_SLOT;
-  bool fold = false;
 };
 
 // The shape a LoopRes adapter's weights serve: the target's hidden size, the
