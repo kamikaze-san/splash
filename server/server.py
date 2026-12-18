@@ -1550,7 +1550,7 @@ def main():
                 # A LoopRes adapter is checked here, before the engine starts,
                 # so one this release cannot serve fails naming the file and
                 # the key (server/loopres.py).
-                passes = loopres.validate(args.loop_adapter)
+                passes = loopres.validate(args.loop_adapter, model_root)
             else:
                 passes = _loop_passes(args.loop_adapter)
             print_status(
