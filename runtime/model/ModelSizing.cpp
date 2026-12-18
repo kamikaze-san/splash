@@ -6,6 +6,7 @@
 #include "model/GgufTarget.hpp"
 #include "model/LoraAdapter.hpp"
 #include "model/ModelFactory.hpp"
+#include "model/Qwen3_8PassWeights.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/VisionLoader.hpp"
@@ -109,6 +110,11 @@ StreamableWeights streamableWeights(const std::filesystem::path &root, const Mod
     result.loadedBytes += qwen4LoopImageBytes(*descriptor.loopAdapter, std::get<Qwen4ExpLayout>(descriptor.target));
   if (descriptor.loopResAdapter)
     result.loadedBytes += qwen3_8LoopImageBytes(*descriptor.loopResAdapter, std::get<Qwen3_8Layout>(descriptor.target));
+  // A loop's later passes' weights load with the target's, their own images
+  // (out/PER_PASS_WEIGHTS.md): the budget counts them before anything loads.
+  if (descriptor.loopResPassWeights)
+    result.loadedBytes +=
+        qwen3_8PassWeightsImageBytes(*descriptor.loopResPassWeights, std::get<Qwen3_8Layout>(descriptor.target));
   if (descriptor.lora)
     result.loadedBytes += loraAdapterBytes(
         root / "lora", *descriptor.lora,

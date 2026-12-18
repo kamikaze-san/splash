@@ -107,6 +107,13 @@ enum class NormStorage : uint8_t { Multipliers, BelowMultipliers };
 // and is taken as one of multipliers.
 [[nodiscard]] NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry);
 
+// normStorage over the full-attention layers [firstLayer, firstLayer +
+// layerCount) alone: a partial checkpoint's (a loop's later passes' weights),
+// which holds no layers outside its range. A range that holds no
+// full-attention layer cannot be told and is refused.
+[[nodiscard]] NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry,
+                                      uint32_t firstLayer, uint32_t layerCount);
+
 // Whether the images hold the norms as F32 rather than bf16 as stored: those
 // stored below their multipliers as the F32 1 + w, but the GDN's gated
 // norm's widened; else, for a geometry whose kernels read F32 norms alone
@@ -121,6 +128,18 @@ enum class NormStorage : uint8_t { Multipliers, BelowMultipliers };
 [[nodiscard]] std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint,
                                                   const QwenTargetDimensions &geometry, NormStorage norms,
                                                   gguf::PlanOptions options = {});
+
+// The images of a RANGE of a target's layers — the layers [firstLayer,
+// firstLayer + layerCount) of `geometry`, a loop's later passes' weights
+// (out/PER_PASS_WEIGHTS.md): the same per-layer sections the whole walk
+// writes (planImages), no head, embedding or table, the norms as `norms`
+// says (normStorage over the range). A range that holds the geometry's PLE
+// layer is refused: its table streams as an image of its own. The checkpoint
+// outlives them.
+[[nodiscard]] std::vector<gguf::Image> planLayerImages(const SafetensorsCheckpoint &checkpoint,
+                                                        const QwenTargetDimensions &geometry, uint32_t firstLayer,
+                                                        uint32_t layerCount, NormStorage norms,
+                                                        gguf::PlanOptions options = {});
 
 // Where a checkpoint holds (a part of) a section of a family's images
 // (gguf::Section), as the family's names give it (planTargetImages): a module

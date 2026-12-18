@@ -1255,6 +1255,11 @@ ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint) {
   if (checkpoint.find("language_model.model.embed_tokens.weight")) return ModuleNames::Mlx;
   if (checkpoint.find("model.language_model.embed_tokens.weight")) return ModuleNames::Transformers;
   if (checkpoint.find("model.embed_tokens.weight")) return ModuleNames::MlxLm;
+  // A partial checkpoint (a loop's later passes' weights) holds no token
+  // table: any tensor of its first layer names its convention as well.
+  if (!checkpoint.names("language_model.model.layers.0.").empty()) return ModuleNames::Mlx;
+  if (!checkpoint.names("model.language_model.layers.0.").empty()) return ModuleNames::Transformers;
+  if (!checkpoint.names("model.layers.0.").empty()) return ModuleNames::MlxLm;
   throw WeightStoreError("the checkpoint holds no token table: language_model.model.embed_tokens, "
                          "model.language_model.embed_tokens or model.embed_tokens");
 }
@@ -1275,11 +1280,16 @@ PleTableModules pleTableModules(const SafetensorsCheckpoint &checkpoint, uint32_
   return table;
 }
 
-NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry) {
+namespace {
+
+// normStorage over the full-attention layers [first, first + count): the
+// range's q and k norms tell it as the whole checkpoint's do.
+NormStorage normStorageOf(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry,
+                          uint32_t first, uint32_t count) {
   const ModuleNames names = moduleNames(checkpoint);
   double sum = 0.0;
-  uint64_t count = 0;
-  for (uint32_t layer = 0; layer < geometry.layers; ++layer) {
+  uint64_t values = 0;
+  for (uint32_t layer = first; layer < first + count; ++layer) {
     if (!geometry.isFullAttentionLayer(layer)) continue;
     for (const char *norm : {"self_attn.q_norm.weight", "self_attn.k_norm.weight"}) {
       const std::string name = layerPrefix(names, layer) + norm;
@@ -1288,20 +1298,33 @@ NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTarge
           tensor->bytes != uint64_t{geometry.attentionHeadDimension} * 2)
         throw WeightStoreError("source tensor type or shape does not match: " + name);
       if (!checkpoint.holdsValues()) continue;
-      std::vector<uint16_t> values(geometry.attentionHeadDimension);
-      tensor->read(0, {reinterpret_cast<uint8_t *>(values.data()), values.size() * sizeof(uint16_t)});
-      for (const uint16_t value : values)
+      std::vector<uint16_t> read(geometry.attentionHeadDimension);
+      tensor->read(0, {reinterpret_cast<uint8_t *>(read.data()), read.size() * sizeof(uint16_t)});
+      for (const uint16_t value : read)
         sum += tensor->dtype == "F16" ? static_cast<float>(std::bit_cast<__fp16>(value)) : widenBfloat16(value);
-      count += values.size();
+      values += read.size();
     }
   }
   // Of headers alone, the storage the start that reads them tells: it
   // changes how the norms convert, not which tensors the plan reads.
   if (!checkpoint.holdsValues()) return NormStorage::Multipliers;
-  if (!count) throw WeightStoreError("the checkpoint holds no attention q or k norm to tell its norms' storage by");
-  const double mean = sum / double(count), multipliers = geometry.attentionNormMean, below = multipliers - 1.0;
+  if (!values) throw WeightStoreError("the checkpoint holds no attention q or k norm to tell its norms' storage by");
+  const double mean = sum / double(values), multipliers = geometry.attentionNormMean, below = multipliers - 1.0;
   return std::abs(mean - below) < std::abs(mean - multipliers) ? NormStorage::BelowMultipliers
                                                                : NormStorage::Multipliers;
+}
+
+} // namespace
+
+NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry) {
+  return normStorageOf(checkpoint, geometry, 0, geometry.layers);
+}
+
+NormStorage normStorage(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry,
+                        uint32_t firstLayer, uint32_t layerCount) {
+  if (firstLayer + layerCount > geometry.layers)
+    throw WeightStoreError("a layer range past the geometry's layers cannot hold its norms' storage");
+  return normStorageOf(checkpoint, geometry, firstLayer, layerCount);
 }
 
 namespace {
@@ -1333,6 +1356,25 @@ std::vector<gguf::Image> planImages(const SafetensorsCheckpoint &checkpoint, con
         return Builder(checkpoint, geometry, names, norms, std::move(name), layer, type, options);
       },
       [&](Builder &b) { images.push_back(b.finish()); });
+  return images;
+}
+
+std::vector<gguf::Image> planLayerImages(const SafetensorsCheckpoint &checkpoint, const QwenTargetDimensions &geometry,
+                                        uint32_t firstLayer, uint32_t layerCount, NormStorage storage,
+                                        gguf::PlanOptions options) {
+  if (firstLayer + layerCount > geometry.layers)
+    throw WeightStoreError("a layer range past the geometry's layers cannot be planned");
+  if (geometry.pleWidth() && geometry.pleLayer >= firstLayer && geometry.pleLayer < firstLayer + layerCount)
+    throw WeightStoreError("a layer range holds the PLE layer, whose table a range does not plan");
+  const ModuleNames names = moduleNames(checkpoint);
+  const Conversion norms = normConversion(storage, geometry);
+  std::vector<gguf::Image> images;
+  for (uint32_t index = firstLayer; index < firstLayer + layerCount; ++index) {
+    Builder b(checkpoint, geometry, names, norms, "layer-" + std::to_string(index) + ".bin", index,
+              geometry.isFullAttentionLayer(index) ? 1u : 0u, options);
+    layer(b, geometry, modelPrefix(names) + "layers." + std::to_string(index) + ".", index);
+    images.push_back(b.finish());
+  }
   return images;
 }
 

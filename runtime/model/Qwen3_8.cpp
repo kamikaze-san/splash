@@ -1,4 +1,5 @@
 #include "model/Qwen3_8.hpp"
+#include "model/Qwen3_8PassWeights.hpp"
 #include "model/QwenTargetLoader.hpp"
 
 #include <cstring>
@@ -62,9 +63,12 @@ SafetensorsTargetPlan safetensorsTargetPlan(const Qwen3_8Layout &layout) {
 }
 
 Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
-                                  const QwenTargetFiles &files, Qwen3_8LoopFiles *adapter) {
+                                  const QwenTargetFiles &files, Qwen3_8LoopFiles *adapter,
+                                  Qwen3_8PassWeightsFiles *passWeights) {
   if (layout.looped() != (adapter != nullptr))
     throw WeightStoreError("a looped Qwen3.8-27B layout loads with its LoopRes adapter, and only it");
+  if (passWeights && !adapter)
+    throw WeightStoreError("a loop's later passes' weights load with its LoopRes adapter");
   // Its weight layers load as a layout without a loop does; the weights keep
   // the layout its target runs.
   const Qwen3_8Layout weightLayout = layout.weightLayout();
@@ -87,6 +91,10 @@ Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout la
     WeightFile file = adapter->open();
     weights.loop = readQwen3_8Loop(file, adapter->plan(), layout);
   }
+  // The loop's later passes' weights, read after its own: every pass after
+  // the first binds these layer structs instead of the target's own of the
+  // same weight layers (out/PER_PASS_WEIGHTS.md).
+  if (passWeights) weights.passWeights = readQwen3_8PassWeights(*passWeights, layout, weights.files);
   if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
     if (const std::optional<GgufRotation> &rotation = gguf->get().rotation()) rotateInputs(backend, weights, *rotation);
   return weights;

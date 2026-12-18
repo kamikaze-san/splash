@@ -4,6 +4,7 @@
 #include "model/GgufTarget.hpp"
 #include "model/LoraAdapter.hpp"
 #include "model/QwenState.hpp"
+#include "model/Qwen3_8PassWeights.hpp"
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsTarget.hpp"
 #include "model/SparseRowStore.hpp"
@@ -72,7 +73,11 @@ TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, con
                          const Qwen3_8Layout &layout, const QwenTargetFiles &files) {
   std::optional<Qwen3_8LoopFiles> adapter;
   if (descriptor.loopResAdapter) adapter.emplace(backend, images, *descriptor.loopResAdapter, layout);
-  return loadQwen3_8Weights(backend, layout, files, adapter ? &*adapter : nullptr);
+  std::optional<Qwen3_8PassWeightsFiles> passWeights;
+  if (descriptor.loopResPassWeights)
+    passWeights.emplace(backend, images, *descriptor.loopResPassWeights, layout);
+  return loadQwen3_8Weights(backend, layout, files, adapter ? &*adapter : nullptr,
+                            passWeights ? &*passWeights : nullptr);
 }
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
                          const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {

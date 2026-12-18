@@ -339,6 +339,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen3_8.cpp \
 	runtime/model/Qwen3_8Loop.cpp \
 	runtime/model/Qwen3_8LoopSteps.cpp \
+	runtime/model/Qwen3_8PassWeights.cpp \
 	runtime/model/Qwen4Exp.cpp \
 	runtime/model/Qwen4Loop.cpp \
 	runtime/model/Qwen4Steps.cpp \

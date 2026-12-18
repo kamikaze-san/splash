@@ -127,16 +127,29 @@ struct Qwen3_8LayerWeights final {
 
 using Qwen3_8WeightsBase = QwenTargetWeights<Qwen3_8Layout, Qwen3_8LayerWeights>;
 
+// A loop's later passes' weights (model/Qwen3_8PassWeights.hpp): the loop's
+// own weight layers, first to end - 1, read from the folder its adapter's
+// manifest names, in any quantisation the engine loads. Every pass after the
+// first binds these instead of the target's own layers of the same weight
+// layers; the first pass and the layers outside the loop never do.
+struct Qwen3_8PassWeights final {
+  std::vector<Qwen3_8LayerWeights> layers;
+};
+
 // Its weights, with a LoopRes adapter's when its layout is looped
 // (model/Qwen3_8Loop.hpp): the router its steps run between the loop's
 // applications.
 struct Qwen3_8Weights final : Qwen3_8WeightsBase {
   std::optional<LoopResWeights> loop;
+  std::optional<Qwen3_8PassWeights> passWeights;
 };
+
+class Qwen3_8PassWeightsFiles;
 
 [[nodiscard]] Qwen3_8Weights
 loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
-                   const QwenTargetFiles &files, Qwen3_8LoopFiles *adapter = nullptr);
+                   const QwenTargetFiles &files, Qwen3_8LoopFiles *adapter = nullptr,
+                   Qwen3_8PassWeightsFiles *passWeights = nullptr);
 
 // Its GGUF and checkpoint plans: its weight layers' (weightLayout()), whatever
 // loop an adapter runs over them.
