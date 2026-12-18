@@ -17,8 +17,8 @@ uint64_t bfloat16Bytes(uint64_t rows, uint64_t width) { return rows * width * si
 uint64_t float32Bytes(uint64_t rows, uint64_t width) { return rows * width * sizeof(float); }
 
 void requireShape(LoopResShape shape) {
-  if (!shape.hidden || !shape.heads || shape.hidden % shape.heads || !shape.keyRows || !shape.slots ||
-      !shape.sites || shape.sites > shape.slots)
+  if (!shape.hidden || !shape.heads || shape.hidden % shape.heads || !shape.kLoopRows || !shape.keyRows ||
+      !shape.slots || !shape.sites || shape.sites > shape.slots)
     throw std::invalid_argument("invalid LoopRes shape");
   if (shape.slots > LOOP_RES_MAXIMUM_SOURCES)
     throw std::invalid_argument("a LoopRes bank holds more slots than a site reads sources");
@@ -61,7 +61,7 @@ void LoopRes::addRoute(metal::CommandGraph &graph, LoopResRoute route, LoopResSh
   requireBytes(route.query, float32Bytes(rows, shape.hidden), "LoopRes query");
   requireBytes(route.pseudo, float32Bytes(shape.sites, shape.hidden), "LoopRes w_pseudo");
   requireBytes(route.keyNorm, float32Bytes(1, shape.hidden), "LoopRes key norm");
-  requireBytes(route.kLoop, float32Bytes(shape.keyRows, shape.hidden), "LoopRes k_loop");
+  requireBytes(route.kLoop, float32Bytes(shape.kLoopRows, shape.hidden), "LoopRes k_loop");
   requireBytes(route.relBias, float32Bytes(uint64_t{shape.sites} * shape.heads * shape.keyRows, 1),
                "LoopRes rel_bias");
   const LoopResRouteParams params{rows,          sources,              site,

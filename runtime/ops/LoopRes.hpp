@@ -24,11 +24,13 @@ struct LoopResRoute final {
 };
 
 // The shape a LoopRes adapter's weights serve: the target's hidden size, the
-// router's heads, k_loop's rows (rel_bias's columns) and the bank's slots,
-// and the sites its rel_bias and w_pseudo rows and source tables hold.
+// router's heads, k_loop's rows the adapter's image holds (its sites' source
+// tables name them), rel_bias's columns, and the bank's slots, and the sites
+// its rel_bias and w_pseudo rows and source tables hold.
 struct LoopResShape final {
   uint32_t hidden = 0;
   uint32_t heads = 0;
+  uint32_t kLoopRows = 0;
   uint32_t keyRows = 0;
   uint32_t slots = 0;
   uint32_t sites = 0;

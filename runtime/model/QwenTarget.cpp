@@ -753,8 +753,8 @@ private:
                             .sources = backend_.view(sources_,
                                                     *site * kLoopResMaximumSources * sizeof(LoopResSource),
                                                     table.count * sizeof(LoopResSource))},
-                           {.hidden = hidden, .heads = adapter.plan.heads, .keyRows = adapter.plan.keyRows,
-                            .slots = loopResBankSlots(weights_.layout),
+                           {.hidden = hidden, .heads = adapter.plan.heads, .kLoopRows = adapter.plan.keys,
+                            .keyRows = adapter.plan.keyRows, .slots = loopResBankSlots(weights_.layout),
                             .sites = uint32_t(adapter.sites.size())},
                            rows, *site);
   }

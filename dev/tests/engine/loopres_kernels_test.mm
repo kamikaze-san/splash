@@ -94,8 +94,9 @@ using Extents = std::initializer_list<splash::test::BufferExtent>;
 // slots and the sites its rel_bias holds, of the loop its adapter runs
 // (16 to 48 twice, in superblocks of the family's attention period).
 constexpr uint32_t kSuperblocks = (48 - 16) / 4, kHidden = model::Qwen3_8Layout{}.hiddenSize, kHeads = 8,
-                   kKeyRows = 25, kSlots = 1 + 2 * kSuperblocks, kSites = kSuperblocks + 1,
-                   kRank = model::kLoopResQueryRank;
+                   kKeyRows = 25, kSlots = 1 + 2 * kSuperblocks,
+                   kLoopRows = kSlots, // the rows the sites' tables name, the image's
+                   kSites = kSuperblocks + 1, kRank = model::kLoopResQueryRank;
 constexpr float kEpsilon = 1e-6F;
 
 // The site's sources the model's adapter derives (model/Qwen3_8Loop.cpp's
@@ -119,7 +120,7 @@ void routeTest(MetalBackend &backend, uint32_t rows, uint32_t site, uint32_t sou
   const std::vector<float> query = randoms(rng, uint64_t{rows} * kHidden, 0.5f);
   const std::vector<float> pseudo = randoms(rng, uint64_t{kSites} * kHidden, 0.5f);
   const std::vector<float> keyNorm = randoms(rng, kHidden, 0.25f);
-  const std::vector<float> kLoop = randoms(rng, uint64_t{kKeyRows} * kHidden, 0.05f);
+  const std::vector<float> kLoop = randoms(rng, uint64_t{kLoopRows} * kHidden, 0.05f);
   const std::vector<float> relBias = randoms(rng, uint64_t{kSites} * kHeads * kKeyRows, 0.75f);
   const std::vector<uint16_t> residual = bf16s(randoms(rng, uint64_t{rows} * kHidden, 1.0f));
   std::vector<LoopResSource> bound;
@@ -180,7 +181,7 @@ void routeTest(MetalBackend &backend, uint32_t rows, uint32_t site, uint32_t sou
                             .pseudo = upload(backend, pseudo), .keyNorm = upload(backend, keyNorm),
                             .kLoop = upload(backend, kLoop), .relBias = upload(backend, relBias),
                             .sources = boundBuffer},
-                           {.hidden = kHidden, .heads = kHeads, .keyRows = kKeyRows, .slots = kSlots,
+                           {.hidden = kHidden, .heads = kHeads, .kLoopRows = kLoopRows, .keyRows = kKeyRows, .slots = kSlots,
                             .sites = kSites},
                            rows, site);
     run(backend, graph);
@@ -257,13 +258,13 @@ int main(int argc, const char *argv[]) {
            {2, rowBytes * 4, 4, "LoopRes query"},
            {3, uint64_t{kSites} * kHidden * 4, 4, "LoopRes w_pseudo"},
            {4, uint64_t{kHidden} * 4, 4, "LoopRes key norm"},
-           {5, uint64_t{kKeyRows} * kHidden * 4, 4, "LoopRes k_loop"},
+           {5, uint64_t{kLoopRows} * kHidden * 4, 4, "LoopRes k_loop"},
            {6, uint64_t{kSites} * kHeads * kKeyRows * 4, 4, "LoopRes rel_bias"}},
           [&](CommandGraph &graph, const std::vector<MetalBuffer> &b) {
             ops::LoopRes::addRoute(graph,
                                    {b[0], b[1], b[2], b[3], b[4], b[5], b[6],
                                     upload(backend, std::vector<LoopResSource>(kSlots))},
-                                   {.hidden = kHidden, .heads = kHeads, .keyRows = kKeyRows, .slots = kSlots,
+                                   {.hidden = kHidden, .heads = kHeads, .kLoopRows = kLoopRows, .keyRows = kKeyRows, .slots = kSlots,
                                     .sites = kSites},
                                    rows, kSites - 1);
           });
@@ -279,7 +280,7 @@ int main(int argc, const char *argv[]) {
           [&] {
             ops::LoopRes::addRoute(refused,
                                    {absent, absent, absent, absent, absent, absent, absent, absent},
-                                   {.hidden = kHidden, .heads = 4, .keyRows = kKeyRows, .slots = kSlots,
+                                   {.hidden = kHidden, .heads = 4, .kLoopRows = kLoopRows, .keyRows = kKeyRows, .slots = kSlots,
                                     .sites = kSites},
                                    rows, 0);
           },
@@ -288,7 +289,7 @@ int main(int argc, const char *argv[]) {
           [&] {
             ops::LoopRes::addRoute(refused,
                                    {absent, absent, absent, absent, absent, absent, absent, absent},
-                                   {.hidden = kHidden, .heads = kHeads, .keyRows = kKeyRows, .slots = kSlots,
+                                   {.hidden = kHidden, .heads = kHeads, .kLoopRows = kLoopRows, .keyRows = kKeyRows, .slots = kSlots,
                                     .sites = kSites},
                                    rows, kSites);
           },
@@ -297,7 +298,7 @@ int main(int argc, const char *argv[]) {
           [&] {
             ops::LoopRes::addRoute(refused,
                                    {absent, absent, absent, absent, absent, absent, absent, absent},
-                                   {.hidden = kHidden, .heads = kHeads, .keyRows = kKeyRows, .slots = kSlots,
+                                   {.hidden = kHidden, .heads = kHeads, .kLoopRows = kLoopRows, .keyRows = kKeyRows, .slots = kSlots,
                                     .sites = kSites},
                                    rows, 0);
           },
