@@ -1,5 +1,8 @@
 #include "engine/NativeArguments.hpp"
 
+#include "model/Qwen3_8Loop.hpp"
+#include "model/Qwen4Loop.hpp"
+
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -101,13 +104,18 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
   return root;
 }
 
-// The model `root` holds (model::inspectModelRoot), with its loop adapter
-// (model::withLoopAdapter), whose refusal is the root's.
+// The model `root` holds (model::inspectModelRoot), with its loop adapter,
+// whose refusal is the root's: a folder holding the Qwen4 loop's manifest
+// (model::withLoopAdapter) or a LoopRes one (model::withLoopResAdapter), a
+// folder holding no manifest of either refused by the LoopRes path's read.
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
                                     const std::optional<std::filesystem::path> &loopAdapter) {
   try {
     model::ModelDescriptor model = model::inspectModelRoot(root);
-    return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
+    if (!loopAdapter) return model;
+    if (std::filesystem::exists(*loopAdapter / model::kLoopAdapterManifest))
+      return model::withLoopAdapter(std::move(model), *loopAdapter);
+    return model::withLoopResAdapter(std::move(model), *loopAdapter);
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
   }

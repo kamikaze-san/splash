@@ -1851,6 +1851,74 @@ void testLoopAdapter(const std::filesystem::path &fixtures) {
           "a loop adapter over Qwen3.8-27B was accepted");
 }
 
+// Sabi-Noema-1.5's LoopRes manifest, as its adapter's release ships it.
+constexpr std::string_view kLoopResManifest =
+    R"({"loop_start": 16, "loop_end": 48, "state_policy": "A_FULL", "num_loops": 2, )"
+    R"("max_loops": 3, "lora_rank": 0, "gate_lora_rank": 0, "lora_alpha": 0.0, "lora_dropout": 0.0, )"
+    R"("lora_targets": ["in_proj_qkv"], "mixer_type": "loopres", "mixer_bottleneck": 1024, )"
+    R"("use_parcae_anchor": true, "anchor_init": 0.0, "pass_gate_init": 0.1, )"
+    R"("loopres_granularity": "superblock", "loopres_window": 2, "loopres_include_prelude": true, )"
+    R"("loopres_query_rank": 128, "loopres_exit_attn": true, "loopres_seq_prior": 2.5, )"
+    R"("loopres_num_heads": 8, "per_pass_lora": false, "coda_lora_rank": 0, "coda_lora_alpha": null, )"
+    R"("unfreeze_core": false, "unfreeze_coda": false, "attn_implementation": "sdpa", )"
+    R"("kv_policy": "a_full", "lpt_local_window": 256, "index_cache_k": 512, )"
+    R"("index_cache_sink": 4, "index_cache_local": 128, "xkv_rank": 64})";
+
+// A LoopRes adapter over Qwen3.8-27B (withLoopResAdapter): its layout runs 96
+// layer applications of its 64 weight layers, KV and state of each, its draft
+// reads the last pass's rows and its source identity counts the adapter's
+// files; a manifest of another loop or router, and a target of another
+// family, are refused.
+void testLoopResAdapter(const std::filesystem::path &fixtures) {
+  const model::ModelDescriptor base = inspect(mlxModel(fixtures, "qwen3.8-27b"));
+  const test::TemporaryDirectory adapter("splash-loopres-adapter");
+  const auto withManifest = [&](std::string_view from, std::string_view to) {
+    std::string manifest(kLoopResManifest);
+    if (!from.empty()) manifest.replace(manifest.find(from), from.size(), to);
+    test::writeFile(adapter.path() / "adapter_config.json", manifest);
+    test::writeFile(adapter.path() / "adapter.safetensors", "weights");
+    return model::withLoopResAdapter(base, adapter.path());
+  };
+  const model::ModelDescriptor looped = withManifest("", "");
+  const auto &layout = std::get<model::Qwen3_8Layout>(looped.target);
+  constexpr std::array<uint32_t, 5> lastPass{5, 51, 65, 79, 93};
+  require(looped.valid() && layout.layers == 96 && layout.weightLayers() == 64 &&
+              layout.weightLayout() == model::Qwen3_8Layout{} && looped.targetKvLayout == layout.kvLayout() &&
+              looped.targetKvLayout.attentionLayers == 24 && looped.stateLayout.target.layers == 72 &&
+              looped.loopResAdapter == adapter.path() &&
+              std::ranges::equal(looped.draft.targetLayerIds(), lastPass) &&
+              looped.sourceIdentity != base.sourceIdentity,
+          "a LoopRes adapter over Qwen3.8-27B made another descriptor");
+  require(!base.loopResAdapter && !base.loopAdapter && std::get<model::Qwen3_8Layout>(base.target) == model::Qwen3_8Layout{},
+          "a Qwen3.8-27B without an adapter is not its family's");
+  model::ModelDescriptor unlooped = looped;
+  unlooped.loopResAdapter.reset();
+  require(!unlooped.valid(), "a looped target without its adapter was valid");
+  for (const auto &[from, to, error] : std::initializer_list<std::array<std::string_view, 3>>{
+           {R"("num_loops": 2)", R"("num_loops": 3)", "num_loops must be 2"},
+           {R"("loop_end": 48)", R"("loop_end": 47)", "does not fit"},
+           {R"("loop_start": 16)", R"("loop_start": 0)", "no prelude"},
+           {R"("loop_start": 16)", R"("loop_start": 18)", "does not fit"},
+           {R"("superblock")", R"("layer")", "granularity mismatch"},
+           {R"("loopres_include_prelude": true)", R"("loopres_include_prelude": false)", "must be true"},
+           {R"("loopres_exit_attn": true)", R"("loopres_exit_attn": false)", "must be true"},
+           {R"("per_pass_lora": false)", R"("per_pass_lora": true)", "must be false"},
+           {R"("loopres_query_rank": 128)", R"("loopres_query_rank": 64)", "loopres_query_rank mismatch"},
+           {R"("loopres_num_heads": 8)", R"("loopres_num_heads": 16)", "loopres_num_heads mismatch"},
+           {R"("loopres_window": 2)", R"("loopres_window": 3)", "loopres_window must be at most 2"},
+           {R"("lora_rank": 0)", R"("lora_rank": 16)", "lora_rank mismatch"},
+           {R"("state_policy": "A_FULL")", R"("state_policy": "A_QUANT")", "state_policy must be A_FULL"},
+           {R"("max_loops": 3)", R"("max_loops": 1)", "max_loops is under"}})
+    rejects([&] { static_cast<void>(withManifest(from, to)); }, error,
+            "a LoopRes manifest with " + std::string(to) + " was accepted");
+  static_cast<void>(withManifest("", ""));
+  rejects([&] { static_cast<void>(model::withLoopResAdapter(looped, adapter.path())); }, "does not fit",
+          "a LoopRes adapter over a looped target was accepted");
+  const model::ModelDescriptor moe = inspect(mlxModel(fixtures, "qwen3.6-35b-a3b"));
+  rejects([&] { static_cast<void>(model::withLoopResAdapter(moe, adapter.path())); }, "a Qwen3.8-27B target alone",
+          "a LoopRes adapter over Qwen3.6-35B-A3B was accepted");
+}
+
 // A root's LoRA adapter is a plain PEFT LoRA, whose rank and scale the
 // descriptor takes, and its modules' own from rank_pattern and alpha_pattern;
 // a configuration that changes what a module computes is refused by the key
@@ -1987,10 +2055,11 @@ int main(int argc, char **argv) {
     testInkling2(argv[1]);
     testNextLayerMix(argv[1]);
     testLoopAdapter(argv[1]);
+    testLoopResAdapter(argv[1]);
     testDraftHeads(argv[1]);
     std::cout << "model configuration: every family, LoRA adapters, sources, one rule per value, quantization, vision, "
                  "pruned experts, the installer's check, YaRN, Flint, Inkling-2-Mini, the next layer's mix, loop "
-                 "adapters, draft heads PASS\n";
+                 "adapters, LoopRes, draft heads PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

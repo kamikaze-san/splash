@@ -1,5 +1,6 @@
 #pragma once
 
+#include "LayerLoop.hpp"
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
@@ -18,6 +19,18 @@ struct Qwen3_8Layout final : QwenHybridLayout {
   // checkpoint of it loads too.
   static constexpr std::string_view modelType = "qwen3_5_text";
   static constexpr std::string_view ggufArchitecture = "qwen35";
+
+  // A LoopRes adapter's loop (model/Qwen3_8Loop.hpp, withLoopResAdapter):
+  // layers loopFirstLayer to loopEndLayer - 1 run loopPasses times a token,
+  // in superblocks of fullAttentionPeriod layers, and at the entry of each
+  // superblock of every pass after the first, and at the loop's exit, a
+  // router replaces the residual with a mixture of the residuals before it.
+  // Without one a single pass, whose `layers` are its weight layers; with
+  // one, `layers` are its layer applications (loop()), which the runtime's
+  // KV and state follow, while its weights load as weightLayout()'s.
+  uint32_t loopFirstLayer = 0;
+  uint32_t loopEndLayer = 0;
+  uint32_t loopPasses = 1;
 
   // Qwen3.8-27B's, its first family (kFamilies).
   constexpr Qwen3_8Layout()
@@ -48,6 +61,39 @@ struct Qwen3_8Layout final : QwenHybridLayout {
                           .intermediateSize = 17408},
                          "Qwen3.8-27B"} {}
   bool operator==(const Qwen3_8Layout &) const = default;
+
+  [[nodiscard]] constexpr bool looped() const noexcept { return loopPasses > 1; }
+  [[nodiscard]] constexpr uint32_t weightLayers() const noexcept {
+    return layers - (loopPasses - 1) * (loopEndLayer - loopFirstLayer);
+  }
+  [[nodiscard]] constexpr LayerLoop loop() const noexcept {
+    return {weightLayers(), loopFirstLayer, loopEndLayer, loopPasses};
+  }
+  // Whether a loop of layers first to end - 1 over `passes` passes fits a
+  // layout without one: whole periods of its attention layers, so that every
+  // application attends as its weight layer does, and at least two passes.
+  // A LoopRes adapter runs its mixers at the superblocks its
+  // fullAttentionPeriod bounds, which the span's whole periods give.
+  [[nodiscard]] constexpr bool loopFits(uint32_t first, uint32_t end, uint32_t passes) const noexcept {
+    return !looped() && passes >= 2 && first < end && end <= layers && first < 64 && fullAttentionPeriod &&
+           (end - first) % fullAttentionPeriod == 0;
+  }
+  [[nodiscard]] constexpr Qwen3_8Layout withLoop(uint32_t first, uint32_t end, uint32_t passes) const noexcept {
+    Qwen3_8Layout looped = *this;
+    looped.layers = layers + (passes - 1) * (end - first);
+    looped.loopFirstLayer = first;
+    looped.loopEndLayer = end;
+    looped.loopPasses = passes;
+    return looped;
+  }
+  // The layout its weights load as: its own without the loop.
+  [[nodiscard]] constexpr Qwen3_8Layout weightLayout() const noexcept {
+    Qwen3_8Layout base = *this;
+    base.layers = weightLayers();
+    base.loopFirstLayer = base.loopEndLayer = 0;
+    base.loopPasses = 1;
+    return base;
+  }
 };
 
 struct Qwen3_8LayerWeights final {
