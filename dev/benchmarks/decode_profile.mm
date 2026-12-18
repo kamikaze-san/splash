@@ -5,7 +5,7 @@
 //                  [--ple-memory auto|off|SIZE]
 //                  [--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--attribute on|off]
 //                  [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] [--chat-tokens FILE]
-//                  [--warmups on|off] [--warmup-widths N] [--serving-check on|off]
+//                  [--warmups on|off] [--warmup-widths N] [--serving-check on|off] [--loop-adapter FOLDER]
 //   decode-profile METALLIB MODEL_ROOT --images HxW[,HxW...] [--cycles K]
 //
 // Drives the real model runtime with Metal dispatch profiling enabled, so
@@ -67,6 +67,8 @@
 
 #include "benchmarks/ExpertRouting.hpp"
 #include "engine/Types.hpp"
+#include "model/Qwen3_8Loop.hpp"
+#include "model/Qwen4Loop.hpp"
 #include "model/Runtime.hpp"
 #include "model/RuntimeInstrumentation.hpp"
 #include "ops/PageStorage.hpp"
@@ -657,7 +659,7 @@ int main(int argc, char **argv) {
                      "[--ple-memory auto|off|SIZE] "
                      "[--dispatch-list FILE] [--verify-rows auto|all] [--step-rows T] [--lane-rows R] [--activations auto|bf16] [--attribute on|off] [--census on|off] [--census-cycles N] [--plain R] [--experts on|off] "
                      "[--widths N] "
-                     "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] "
+                     "[--warmups on|off] [--warmup-widths N] [--serving-check on|off] [--loop-adapter FOLDER] "
                      "[--prompt chat|counting|FILE[,FILE...]] [--chat-tokens FILE] "
                      "[--step-log on|off] "
                      "[--block-plans on|off] "
@@ -703,6 +705,10 @@ int main(int argc, char **argv) {
       std::vector<std::filesystem::path> promptFiles;
       // The chat request's and the counting request's tokens in the model's own (--chat-tokens).
       std::optional<std::filesystem::path> chatTokens;
+      // A loop adapter's folder, as serve-native's --loop-adapter takes it
+      // (engine/NativeArguments.cpp): a Qwen4 loop's or a LoopRes one, by the
+      // manifest its folder holds.
+      std::optional<std::filesystem::path> loopAdapter;
       // Sampled answers at Qwen's recommended top-k 20 and top-p 0.95, and a
       // thinking budget the answers think under from an open thinking block.
       Answer answer;
@@ -833,6 +839,9 @@ int main(int argc, char **argv) {
         } else if (option == "--dispatch-list") {
           dispatchList = argv[index + 1];
           textOptions = true;
+        } else if (option == "--loop-adapter") {
+          loopAdapter = std::filesystem::absolute(std::filesystem::path(argv[index + 1]));
+          textOptions = true;
 
         } else if (option == "--images")
           grids = parseGrids(argv[index + 1]);
@@ -853,7 +862,11 @@ int main(int argc, char **argv) {
         return 0;
       }
       // The model's record and its prompts, refused before Metal opens where they do not fit it.
-      const model::ModelDescriptor descriptor = model::inspectModelRoot(root);
+      model::ModelDescriptor descriptor = model::inspectModelRoot(root);
+      if (loopAdapter)
+        descriptor = std::filesystem::exists(*loopAdapter / model::kLoopAdapterManifest)
+                         ? model::withLoopAdapter(std::move(descriptor), *loopAdapter)
+                         : model::withLoopResAdapter(std::move(descriptor), *loopAdapter);
       if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format))
         throw std::invalid_argument(*refusal);
       std::vector<std::vector<uint32_t>> prompts =
