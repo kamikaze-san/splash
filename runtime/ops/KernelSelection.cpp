@@ -238,7 +238,7 @@ LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind ste
   config.spread = cores >= p.spreadFromCores;
   config.sixteenRows =
       tiles == 1 && config.splits == 1 &&
-      (gateUp ? w.rows > GGUF_COLUMN_ROWS && !pairTensors.empty() &&
+      (gateUp ? w.rows > p.columnMaximumRows && !pairTensors.empty() &&
                     std::all_of(pairTensors.begin(), pairTensors.end(),
                                 [&](const UnitFormats &tensor) {
                                   return stagedProjection(calibration, step, {w.matrix, w.rows}, tensor, {})
@@ -274,15 +274,21 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   // columnSplits over its threadgroups of GGUF_COLUMN_COLUMNS columns.
   if (w.rows <= std::min(p.columnMaximumRows, uint32_t{GGUF_COLUMN_TILE_ROWS}) &&
       w.epilogue != LinearEpilogue::UpWithGate && (!gateUp || unit.oneFormat))
+    // The hyper-connection mix reads K whole: its kernel's grid takes no K
+    // partitions (gguf_column_u), whatever the plain up projection splits.
     return {.tile = LinearTile::GgufColumn,
-            .splits = columnSplits(p.columnSplits, n, k, unit.weightBits16, cores),
+            .splits = w.epilogue == LinearEpilogue::HyperMix ? 1
+                                                            : columnSplits(p.columnSplits, n, k, unit.weightBits16, cores),
             .oneGateUpPass = gateUp};
   // A unit the int8 decode tiles take (rotated PQ2_0) keeps the staged and
   // register tiles, which host those tiles, in either activations: the matrix
   // tile runs bf16 activations alone, unmeasured against them.
   if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
+    // The hyper-connection mix reads K whole here too (gguf_matrix_u_m16).
     return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
+            .splits = w.epilogue == LinearEpilogue::HyperMix
+                          ? 1
+                          : matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -434,6 +440,15 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
   // per weight; the matrix tile runs every plan it takes.
   if (configurations.front().tile == LinearTile::GgufColumn)
     configurations.front().splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores);
+  // A gate/up pair of one format runs the column tile in one pass where its
+  // rows hold them (bf16Projection), whose partials grow with its live rows
+  // and both tensors' columns; the bound holds that plan too, at the most
+  // splits of the fewest bits per weight, the most any format's pair takes.
+  if (w.epilogue == LinearEpilogue::GateUp &&
+      w.rows <= std::min(p.columnMaximumRows, uint32_t{GGUF_COLUMN_TILE_ROWS}))
+    configurations.push_back({.tile = LinearTile::GgufColumn,
+                              .splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores),
+                              .oneGateUpPass = true});
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
         matrixSplits(*p.matrixSplits, n, k, kLeastWeightBits16, calibration.memoryBytesPerSecond);

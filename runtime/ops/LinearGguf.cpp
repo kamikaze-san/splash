@@ -168,12 +168,17 @@ std::pair<const QuantizedSegment &, const QuantizedSegment &> onePassTensors(con
 }
 
 // The column tile's kernel set of a plan of `rows` live rows (GGUF_COLUMN_TILE_ROWS at most): the set that holds
-// them (kernels/decode/linear_gguf_column.metal names its sets _r4 and _r8; the unsuffixed kernels hold
-// GGUF_COLUMN_ROWS rows, which the MoE expert tiles share).
+// them, named by its rows (columnKernelRows; kernels/decode/linear_gguf_column.metal names its sets _r4 and _r8,
+// the unsuffixed kernels holding GGUF_COLUMN_ROWS rows, which the MoE expert tiles share).
 std::string columnRowsSuffix(uint32_t rows) {
-  if (rows <= GGUF_COLUMN_ROWS) return "";
-  if (rows <= 4) return "_r4";
-  return "_r8";
+  switch (columnKernelRows(rows)) {
+    case GGUF_COLUMN_ROWS:
+      return "";
+    case 4:
+      return "_r4";
+    default:
+      return "_r8";
+  }
 }
 
 } // namespace
@@ -881,8 +886,11 @@ bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept
   const LinearConfig &config = plan.configuration();
   const LinearTile tile = config.tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  // The mix plan runs the same tile as the up projection's own plan and reads
+  // K whole, whatever that plan splits (bf16Projection), so its splits do not
+  // decide the fusion.
   return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix || tile == LinearTile::GgufPrefill) &&
-         config.splits == 1 && plan.input() == LinearInput::Plain && plan.destination() == FloatOutput::BFloat16 &&
+         plan.input() == LinearInput::Plain && plan.destination() == FloatOutput::BFloat16 &&
          segments.size() == 1 && !segments.front().isFloat() && !p.planeInputs() &&
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
 }

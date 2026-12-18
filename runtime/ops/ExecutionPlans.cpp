@@ -136,13 +136,17 @@ std::vector<uint32_t> ExecutionPlans::prefillRowClasses(std::optional<std::pair<
   for (uint32_t rows = 1; rows <= SPLASH_PREFILL_TOKEN_BUDGET; ++rows) {
     const LinearPlan plan = linear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
-    // Only the staged, register and matrix tiles' kernels are named by their height.
+    // The staged, register and matrix tiles name their kernels by their
+    // height, the column tile by the kernel set that holds its live rows
+    // (columnKernelRows).
     const bool named =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
+    const uint32_t height =
+        tile == LinearTile::GgufColumn ? columnKernelRows(plan.storageRows()) : named ? plan.storageRows() : 0;
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Prefill, moe->first, moe->second, rows);
-    const std::tuple key{tile, named ? plan.storageRows() : 0, config.expertTile, config.int8Passes,
+    const std::tuple key{tile, height, config.expertTile, config.int8Passes,
                          hyperNorms ? hyperNormGroupRows(rows) : 0u};
     const std::set<std::string> kernels = relativeKernels(*this, relativeAttention, kvLayout, rows);
     if (first.empty() || key != last || !std::ranges::includes(warmed, kernels)) {
@@ -185,10 +189,12 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     const LinearTile tile = plan.configuration().tile;
     const bool named =
         tile == LinearTile::GgufStaged || tile == LinearTile::GgufRegister || tile == LinearTile::GgufMatrix;
+    const uint32_t height =
+        tile == LinearTile::GgufColumn ? columnKernelRows(plan.storageRows()) : named ? plan.storageRows() : 0;
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
-    const std::tuple key{tile, named ? plan.storageRows() : 0, floats.neuralAccelerator && rows >= floats.minimumRows,
+    const std::tuple key{tile, height, floats.neuralAccelerator && rows >= floats.minimumRows,
                          uint32_t(config.expertTile), moe && MoE::plan(moe->first, rows, config).narrow(),
                          uint32_t(config.gateUpPartitions), uint32_t(config.downPartitions),
                          kernels.messageGates ? MessageGate::groupRows(rows) : 0u,

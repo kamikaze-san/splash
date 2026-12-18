@@ -42,6 +42,14 @@ struct UnitFormats final {
 // Formats unknown (arena bounds): the shape's flags.
 [[nodiscard]] UnitFormats unitFormats(const ProjectionShape &shape) noexcept;
 
+// The rows of the column tile's kernel set a plan of `rows` live rows runs:
+// linear_gguf_column.metal names its sets by them (columnRowsSuffix), the
+// unsuffixed kernels holding GGUF_COLUMN_ROWS rows. The classes of a chunk's
+// or step's rows and the kernels its plans run change together in them.
+[[nodiscard]] constexpr uint32_t columnKernelRows(uint32_t rows) noexcept {
+  return rows <= GGUF_COLUMN_ROWS ? GGUF_COLUMN_ROWS : rows <= 4 ? 4 : GGUF_COLUMN_TILE_ROWS;
+}
+
 // How a staged decode plan of a gate/up pair may run: each tensor in a pass of
 // its own (also a single tensor's one pass), both in one, or either.
 enum class Passes : uint8_t { Two, One, Either };

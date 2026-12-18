@@ -1274,10 +1274,15 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
                        " rows after " + std::to_string(chunk->second) + " tokens");
   };
   const Linear &linear = plans.linear();
-  // A projection plan's tile, and a staged tile's height, which names its kernels.
+  // A projection plan's tile, and a tile's height, which names its kernels:
+  // the staged, register and matrix tiles' storage rows, the column tile's
+  // kernel set (linear_gguf_column.metal names its sets _r4 and _r8; the
+  // unsuffixed kernels hold GGUF_COLUMN_ROWS rows).
   const auto tile = [](const LinearPlan &plan) {
     const LinearTile t = plan.configuration().tile;
-    return uint32_t(t) << 8 | (t == LinearTile::GgufStaged ? plan.storageRows() : 0);
+    if (t == LinearTile::GgufColumn) return uint32_t(t) << 8 | columnKernelRows(plan.storageRows());
+    const bool named = t == LinearTile::GgufStaged || t == LinearTile::GgufRegister || t == LinearTile::GgufMatrix;
+    return uint32_t(t) << 8 | (named ? plan.storageRows() : 0);
   };
   // Of one matrix, whose shape the tile a chunk's rows pick does not follow,
   // in each set of formats the plans tell apart; and the input each reads
@@ -1441,6 +1446,7 @@ void decodeClassesHold(const std::string &name, const ExecutionPlans &plans, std
   const Linear &linear = plans.decodeLinear();
   const auto tile = [](const LinearPlan &plan) {
     const LinearTile t = plan.configuration().tile;
+    if (t == LinearTile::GgufColumn) return uint32_t(t) << 8 | columnKernelRows(plan.storageRows());
     const bool named = t == LinearTile::GgufStaged || t == LinearTile::GgufRegister || t == LinearTile::GgufMatrix;
     return uint32_t(t) << 8 | (named ? plan.storageRows() : 0);
   };
@@ -1590,6 +1596,84 @@ void rotatedDecodePlansHold(const std::string &name, const ExecutionPlans &plans
   }
 }
 
+// The hyper-connection mix runs as an up projection's epilogue
+// (ops::LinearEpilogue::HyperMix: gguf_column_u*, gguf_matrix_u_m16,
+// gguf_prefill_u), whose kernels read K whole: their grids take no K
+// partitions, whatever the plain up projection's plan splits. So a mix plan
+// is valid wherever its tile runs, and never splits: a mix plan of any rows a
+// step runs, on the column tile a decode step's narrow rows take, the matrix
+// tile and the prefill tile, must not throw and must not split, on every
+// device. Adds each that throws or splits to `misses`.
+void hyperMixPlansHold(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
+  constexpr uint32_t most = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+  for (const ProjectionCase &c : projectionCases()) {
+    if (c.n % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS)) continue;
+    for (uint32_t rows = 1; rows <= most; ++rows) {
+      // A mix fuses only where its up projection's own plan runs a tile that
+      // takes the epilogue (Linear::takesHyperMix).
+      const LinearTile plain = plans.decodeLinear().plan({{c.n, c.k}, rows, LinearEpilogue::None}).configuration().tile;
+      if (plain != LinearTile::GgufColumn && plain != LinearTile::GgufMatrix) continue;
+      const LinearWorkload w{{c.n, c.k}, rows, LinearEpilogue::HyperMix};
+      try {
+        const LinearPlan plan = plans.decodeLinear().plan(w);
+        if (plan.configuration().tile != plain)
+          misses.push_back(name + " " + c.name + " rows " + std::to_string(rows) +
+                           ": a hyper-connection mix plan runs another tile than its up projection's");
+        else if (plan.configuration().splits != 1)
+          misses.push_back(name + " " + c.name + " rows " + std::to_string(rows) +
+                           ": a hyper-connection mix plan splits K, which its kernels read whole");
+      } catch (const std::exception &error) {
+        misses.push_back(name + " " + c.name + " rows " + std::to_string(rows) + ": a hyper-connection mix plan is " +
+                         "invalid where its up projection's plan runs the tile: " + error.what());
+      }
+    }
+  }
+}
+
+// The decode arena's bound holds the scratch of every plan a step's rows run
+// (Linear::scratchSize over the decode configurations) — a one-format gate/up
+// pair's one-pass column plan among them (QwenTarget runs the pair as one),
+// whose split partials grow with its live rows and both tensors' columns. So
+// for a pair of single tensors of one format, every plan of one to a verify
+// block's rows must fit the bound of its shape over a step of each lane
+// count's rows. Adds each that does not to `misses`.
+void densePairScratchHold(const std::string &name, const ExecutionPlans &plans, std::vector<std::string> &misses) {
+  const FormatSet af4{formatName(GGUF_FMT_AF4G64), {GGUF_FMT_AF4G64}};
+  // The pairs the families serve and a width the column law splits at three
+  // rows while the register tiers stay at four, which no served family has
+  // today and any may take.
+  std::vector<ProjectionCase> cases;
+  for (const ProjectionCase &c : projectionCases())
+    if (c.segments == 1 && c.name.find("gate-up") != std::string::npos) cases.push_back(c);
+  cases.push_back({"pair-4096x5120", 4096, 5120, 1});
+  for (const ProjectionCase &c : cases) {
+    const Projection p = projection(c, af4), gate = projection(c, af4, 1);
+    const std::array<const Projection *, 2> units{&p, &gate};
+    const std::array<UnitFormats, 2> tensors{unitFormats(std::span(&units[0], 1)), unitFormats(std::span(&units[1], 1))};
+    const UnitFormats pair = unitFormats(units);
+    std::vector<LinearScratchSize> needs(kMaximumDecodeTileRows + 1);
+    for (uint32_t rows = 1; rows < needs.size(); ++rows) {
+      const LinearWorkload w{{c.n, c.k}, rows, LinearEpilogue::GateUp};
+      const LinearConfig config =
+          selectProjection(plans.calibration(), Int8Activations::Off, StepKind::Decode, w, pair, tensors);
+      needs[rows].include(Linear::plan(w, config, FloatOutput::BFloat16).scratchSize());
+    }
+    for (uint32_t stepRows = 1; stepRows < needs.size(); ++stepRows) {
+      const LinearScratchSize bound = plans.decodeLinear().scratchSize(p.shape(), stepRows);
+      for (uint32_t rows = 1; rows <= stepRows; ++rows) {
+        const LinearScratchSize &need = needs[rows];
+        if (need.input > bound.input || need.sums > bound.sums || need.partials > bound.partials ||
+            need.counters > bound.counters) {
+          misses.push_back(name + " " + c.name + ": a one-pass pair plan of " + std::to_string(rows) +
+                           " rows takes scratch " + describe(need) + " past the bound of a step of " +
+                           std::to_string(stepRows) + " rows, " + describe(bound));
+          break;
+        }
+      }
+    }
+  }
+}
+
 // ---- Golden file ----------------------------------------------------------
 
 Golden selections(bool dump, Pipelines *library) {
@@ -1715,6 +1799,28 @@ int main(int argc, char **argv) {
                  "count, the down pass's where the law splits them differently, on 8-row tiles up to 32 rows, on "
               << std::size(kDevices) << " devices\n";
     std::vector<std::string> misses;
+    for (const auto [family, cores] : kDevices)
+      for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off}) {
+        hyperMixPlansHold(std::to_string(family) + "," + std::to_string(cores) +
+                              (int8 == Int8Activations::On ? " int8" : " bf16"),
+                          ExecutionPlans(device(family, cores), int8), misses);
+        densePairScratchHold(std::to_string(family) + "," + std::to_string(cores) +
+                                 (int8 == Int8Activations::On ? " int8" : " bf16"),
+                             ExecutionPlans(device(family, cores), int8), misses);
+      }
+    if (!misses.empty()) {
+      for (size_t i = 0; i < misses.size() && i < 40; ++i) std::cerr << misses[i] << '\n';
+      size_t hyper = 0, pairs = 0;
+      for (const std::string &m : misses) m.find("hyper-connection") != std::string::npos ? ++hyper : ++pairs;
+      std::cerr << hyper << " hyper-connection mix plans and " << pairs
+                << " one-pass pair plans break their rules on " << std::size(kDevices) << " devices\n";
+      throw std::runtime_error(std::to_string(misses.size()) +
+                               " hyper-connection mix plans or one-pass pair plans break their rules");
+    }
+    std::cout << "PASS kernel selection: every hyper-connection mix plan is valid and unsplit and every one-pass "
+                 "pair plan fits the decode arena's bound on "
+              << std::size(kDevices) << " devices, int8 activations on and off\n";
+
     for (const auto [family, cores] : kDevices)
       for (const Int8Activations int8 : {Int8Activations::On, Int8Activations::Off})
         warmupCovers(std::to_string(family) + "," + std::to_string(cores) +
