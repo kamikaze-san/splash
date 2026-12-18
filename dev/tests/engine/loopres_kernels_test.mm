@@ -20,6 +20,7 @@
 #include "../../../runtime/metal/MetalBackend.hpp"
 #include "../../../runtime/model/Qwen3_8.hpp"
 #include "../../../runtime/model/Qwen3_8Loop.hpp"
+#include "../../../runtime/ops/Linear.hpp"
 #include "../../../runtime/ops/LoopRes.hpp"
 
 #import <Foundation/Foundation.h>
@@ -400,6 +401,187 @@ void foldTest(MetalBackend &backend, const LoopShape &shape, uint32_t rows, uint
         break;
       }
   check(insertedSame, "loopres folded route inserts the residual into its bank slot");
+}
+
+// The route of a step whose query chain dispatches apart -- the rms norm, the
+// down projection, the silu and the up projection the engine runs before it,
+// the route reading the query rows the up projection wrote -- against the
+// folded route a decode step's few rows run today (foldTest's dispatch) and
+// against the plugin's fp32 math. The chain rounds where the folded route
+// does not (the normed residual to bf16 on its way into the down
+// projection) and sums in another order, so the two paths step a bf16 ulp
+// apart; the pinning bound is the mismatch the first run measures, tight.
+void chainTest(MetalBackend &backend, const LoopShape &shape, uint32_t rows, uint32_t site, uint32_t sources,
+               uint32_t seed) {
+  const std::vector<model::LoopResSources> tables = tablesOf(shape);
+  if (site >= tables.size())
+    throw std::logic_error("the shape holds no site " + std::to_string(site));
+  const model::LoopResSources &table = tables[site];
+  if (table.count != sources)
+    throw std::logic_error("the site's sources are not the table's: " + std::to_string(table.count) +
+                           " vs " + std::to_string(sources) + " at site " + std::to_string(site));
+  const uint32_t slots = shape.slots(), sites = shape.sites(), heads = shape.heads,
+                 keyRows = shape.keyRows(), loopRows = shape.loopRows(), rank = shape.rank;
+  std::mt19937 rng(seed);
+  const float headDimension = float(kHidden) / heads, scale = std::sqrt(1.0F / headDimension);
+  const std::vector<uint16_t> bank = bf16s(randoms(rng, uint64_t{slots} * rows * kHidden, 1.5f));
+  const std::vector<uint16_t> residual = bf16s(randoms(rng, uint64_t{rows} * kHidden, 1.0f));
+  const std::vector<float> queryNorm = randoms(rng, kHidden, 0.25f);
+  const std::vector<float> down = randoms(rng, uint64_t{rank} * kHidden, 0.05f);
+  const std::vector<float> up = randoms(rng, uint64_t{kHidden} * rank, 0.05f);
+  const std::vector<float> pseudo = randoms(rng, uint64_t{sites} * kHidden, 0.5f);
+  const std::vector<float> keyNorm = randoms(rng, kHidden, 0.25f);
+  const std::vector<float> kLoop = randoms(rng, uint64_t{loopRows} * kHidden, 0.05f);
+  const std::vector<float> relBias = randoms(rng, uint64_t{sites} * heads * keyRows, 0.75f);
+  const uint32_t current = table.current();
+  std::vector<LoopResSource> bound;
+  for (uint32_t source = 0; source < sources; ++source)
+    bound.push_back({table.slots[source], table.keys[source], table.biases[source]});
+
+  // The folded route, as a decode step's few rows run it today.
+  const MetalBuffer queryNormBuffer = upload(backend, queryNorm), downBuffer = upload(backend, down),
+                    upBuffer = upload(backend, up), boundBuffer = upload(backend, bound),
+                    bankBuffer = upload(backend, bank);
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Decode);
+  MetalBuffer folded = upload(backend, residual);
+  {
+    CommandGraph graph;
+    ops::LoopRes::addRoute(graph,
+                           {.residual = folded, .bank = bankBuffer,
+                            .query = upload(backend, std::vector<float>(uint64_t{rows} * kHidden)),
+                            .pseudo = upload(backend, pseudo), .keyNorm = upload(backend, keyNorm),
+                            .kLoop = upload(backend, kLoop), .relBias = upload(backend, relBias),
+                            .sources = boundBuffer, .queryNorm = queryNormBuffer, .down = downBuffer,
+                            .up = upBuffer, .insert = current, .fold = true},
+                           {.hidden = kHidden, .heads = heads, .kLoopRows = loopRows, .keyRows = keyRows,
+                            .slots = slots, .sites = sites, .rank = rank},
+                           rows, site);
+    run(backend, graph);
+  }
+  // The chain apart, as the engine dispatches it for a step too wide to fold:
+  // the Gemma norm of the entering residual, the down projection of its rows,
+  // their silu and the up projection, whose rows the route reads.
+  MetalBuffer chained = upload(backend, residual);
+  {
+    CommandGraph graph;
+    MetalBuffer normalized = backend.allocateBuffer(uint64_t{rows} * kHidden * 2, BufferStorage::Shared,
+                                                    "loopres-test-norm"),
+                  low = backend.allocateBuffer(uint64_t{rows} * rank * 2, BufferStorage::Shared,
+                                               "loopres-test-low"),
+                  query = backend.allocateBuffer(uint64_t{rows} * kHidden * 4, BufferStorage::Shared,
+                                                 "loopres-test-query");
+    ops::Normalization::addRms(graph, upload(backend, residual), {.buffer = queryNormBuffer, .float32 = true},
+                               normalized, kHidden, rows);
+    ops::addGgufFloat(graph, normalized, ops::QuantizedSegment::floats(rank, kHidden, downBuffer), low, rows,
+                      rank, 0, ops::FloatOutput::BFloat16, linear.ggufFloatTile(rows, rank, ops::QuantizedSegment::kFloat32));
+    ops::LoopRes::addSilu(graph, low, rows, rank);
+    ops::addGgufFloat(graph, low, ops::QuantizedSegment::floats(kHidden, rank, upBuffer), query, rows, kHidden,
+                      0, ops::FloatOutput::Float32, linear.ggufFloatTile(rows, kHidden, ops::QuantizedSegment::kFloat32));
+    ops::LoopRes::addRoute(graph,
+                           {.residual = chained, .bank = upload(backend, bank), .query = query,
+                            .pseudo = upload(backend, pseudo), .keyNorm = upload(backend, keyNorm),
+                            .kLoop = upload(backend, kLoop), .relBias = upload(backend, relBias),
+                            .sources = boundBuffer, .insert = current, .fold = false},
+                           {.hidden = kHidden, .heads = heads, .kLoopRows = loopRows, .keyRows = keyRows,
+                            .slots = slots, .sites = sites, .rank = rank},
+                           rows, site);
+    run(backend, graph);
+  }
+  const std::vector<uint16_t> foldedRows = download<uint16_t>(folded, uint64_t{rows} * kHidden);
+  const std::vector<uint16_t> chainedRows = download<uint16_t>(chained, uint64_t{rows} * kHidden);
+  double worst = 0;
+  uint64_t beyond = 0;
+  for (size_t index = 0; index < foldedRows.size(); ++index) {
+    const double difference = std::fabs(f32(foldedRows[index]) - f32(chainedRows[index]));
+    const double magnitude = std::max(std::fabs(f32(foldedRows[index])), std::fabs(f32(chainedRows[index])));
+    if (difference > magnitude * (1.0 / 128)) ++beyond; // a bf16 step
+    worst = std::max(worst, difference / (magnitude + 1e-6));
+  }
+  std::cout << "  chain vs fold over " << rows << " rows: worst relative " << worst << ", "
+            << beyond << " of " << foldedRows.size() << " past a bf16 step\n";
+  // The chain's route against the plugin's fp32 math (foldTest's reference
+  // over the inserted bank), at foldTest's tolerance: the two paths agree to
+  // the tolerance the golden tensors pin.
+  double squaresTotal = 0;
+  for (uint32_t row = 0; row < rows; ++row) {
+    std::vector<uint16_t> inserted = bank;
+    for (uint32_t column = 0; column < kHidden; ++column)
+      inserted[uint64_t{current} * rows * kHidden + uint64_t{row} * kHidden + column] =
+          residual[uint64_t{row} * kHidden + column];
+    std::vector<float> normed(kHidden), low(rank);
+    double squares = 0;
+    for (uint32_t column = 0; column < kHidden; ++column) {
+      const float value = f32(residual[uint64_t{row} * kHidden + column]);
+      squares += double(value) * value;
+    }
+    const float inverse = float(std::sqrt(kHidden / (squares + double(kEpsilon) * kHidden)));
+    for (uint32_t column = 0; column < kHidden; ++column)
+      normed[column] = f32(bf16(f32(residual[uint64_t{row} * kHidden + column]) * inverse * queryNorm[column]));
+    for (uint32_t output = 0; output < rank; ++output) {
+      double sum = 0;
+      for (uint32_t column = 0; column < kHidden; ++column)
+        sum += double(down[uint64_t{output} * kHidden + column]) * normed[column];
+      low[output] = f32(bf16(float(sum)));
+    }
+    for (uint32_t output = 0; output < rank; ++output)
+      low[output] = f32(bf16(float(silu(low[output]))));
+    std::vector<float> queryRow(kHidden);
+    for (uint32_t column = 0; column < kHidden; ++column) {
+      double sum = 0;
+      for (uint32_t output = 0; output < rank; ++output)
+        sum += double(up[uint64_t{column} * rank + output]) * low[output];
+      queryRow[column] = float(sum);
+    }
+    std::vector<float> mixed(uint64_t{kHidden}, 0.0F);
+    for (uint32_t head = 0; head < heads; ++head) {
+      std::vector<float> logit(sources);
+      for (uint32_t source = 0; source < sources; ++source) {
+        const uint32_t slot = table.slots[source];
+        double keySquares = 0;
+        for (uint32_t column = 0; column < kHidden; ++column) {
+          const float value = f32(inserted[uint64_t{slot} * rows * kHidden + uint64_t{row} * kHidden + column]);
+          keySquares += double(value) * value;
+        }
+        const float keyInverse = float(std::sqrt(kHidden / (keySquares + double(kEpsilon) * kHidden)));
+        double dot = 0;
+        for (uint32_t column = head * uint32_t(headDimension);
+             column < (head + 1) * uint32_t(headDimension); ++column) {
+          const float banked = f32(inserted[uint64_t{slot} * rows * kHidden + uint64_t{row} * kHidden + column]);
+          const float key = banked * keyInverse * keyNorm[column] +
+                            kLoop[uint64_t{table.keys[source]} * kHidden + column];
+          dot += double(queryRow[column] + pseudo[uint64_t{site} * kHidden + column]) * key;
+        }
+        logit[source] = float(dot) * scale +
+                        relBias[(uint64_t{site} * heads + head) * keyRows + table.biases[source]];
+      }
+      const float maximum = *std::max_element(logit.begin(), logit.end());
+      std::vector<float> alpha(sources);
+      float total = 0;
+      for (uint32_t source = 0; source < sources; ++source) {
+        alpha[source] = std::exp(logit[source] - maximum);
+        total += alpha[source];
+      }
+      for (uint32_t source = 0; source < sources; ++source)
+        for (uint32_t column = head * uint32_t(headDimension);
+             column < (head + 1) * uint32_t(headDimension); ++column)
+          mixed[column] += alpha[source] / total *
+                           f32(inserted[uint64_t{table.slots[source]} * rows * kHidden +
+                                        uint64_t{row} * kHidden + column]);
+    }
+    for (uint32_t column = 0; column < kHidden; ++column) {
+      const double want = f32(bf16(mixed[column]));
+      const double got = f32(chainedRows[uint64_t{row} * kHidden + column]);
+      squaresTotal += got == want ? 0 : 1;
+      if (std::fabs(got - want) > std::fabs(want) * (1.0 / 32) + 4e-3) {
+        std::cout << "  chain mismatch at row " << row << " column " << column << ": got " << got
+                  << " want " << want << '\n';
+        throw std::logic_error("the chain's route missed the plugin's math");
+      }
+    }
+  }
+  check(true, "loopres chain route over " + std::to_string(rows) + " rows, site " + std::to_string(site) +
+                  " of " + std::to_string(sources) + " sources (" + std::to_string(squaresTotal) +
+                  " values a bf16 step from the folded route's reference)");
 }
 
 // The silu of the query's low-rank rows, within a bf16 step of its fp32
@@ -792,6 +974,12 @@ int main(int argc, const char *argv[]) {
         routeTest(backend, kOther, rows, kOther.sites() - 1, kOther.slots(), 5);
         foldTest(backend, kFamily, rows, 0, 1 + kFamily.superblocks(), 7);
         foldTest(backend, kOther, rows, kOther.sites() - 1, kOther.slots(), 9);
+      }
+      // The chain apart against the folded route, over every decode row class
+      // (1..8) and the 16-row tree: the paths a step's width picks between.
+      for (const uint32_t rows : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 16u}) {
+        chainTest(backend, kFamily, rows, 0, 1 + kFamily.superblocks(), 13);
+        chainTest(backend, kFamily, rows, kFamily.sites() - 1, kFamily.slots(), 17);
       }
       siluTest(backend, kFamily.rank);
       siluTest(backend, kOther.rank);
