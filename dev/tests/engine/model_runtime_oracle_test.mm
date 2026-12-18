@@ -7710,6 +7710,19 @@ int main(int argc, char **argv) {
     }
     const engine::AneFfnModel aneFfnModel =
         engine::aneFfnModel(backend, model, operators, format, "model-runtime-oracle " SPLASH_BUILD_ID, {});
+    // The split's plan holds its row scales only for the kinds of command the
+    // model's layers take (AneFfn::fits): a model that queues more two-step
+    // evaluations than the engine holds in flight takes one-step commands
+    // only, so no two-step share's row scales are reserved for it.
+    const std::vector<ops::SwiGluProjections> aneFfnLayers = model::aneFfnLayers(model);
+    require(aneFfnModel.layers == aneFfnLayers.size() &&
+                aneFfnModel.plannedBytes(aneFfnModel.units) ==
+                    ops::AneFfn::plannedBytes(aneFfnLayers,
+                                              {aneFfnModel.units,
+                                               ops::AneFfn::fits(aneFfnModel.layers, ops::AneFfn::Steps::Two)
+                                                   ? aneFfnModel.units
+                                                   : 0}),
+            "the split's plan holds row scales for a kind of command its model's layers do not take");
     engine::AneFfnStart aneFfnStart =
         engine::startAneFfn(aneFfnModel, aneFfnSetting, {.tokens = checksContext}, planMemory, {});
     std::cout << "ane_ffn_outcome=" << engine::aneFfnOutcomeName(aneFfnStart.outcome.kind) << ' '

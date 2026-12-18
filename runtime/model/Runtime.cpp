@@ -2134,10 +2134,11 @@ struct Runtime::Impl {
     std::vector<PrefillChunk> chunks(1);
     // A chunk holds kPrefillRows rows, but a command the Neural Engine's
     // split takes ends its first at its first step's rows, which its
-    // pipelined steps run (ops::AneFfn::firstStepRows).
+    // pipelined steps run (prefillFirstChunkRows of ops::AneFfn::
+    // firstStepRows).
     uint32_t rows = 0;
     for (const ModelBatchItem &item : items) rows += item.tokenCount;
-    const uint32_t firstRows = aneFfn ? aneFfn->firstStepRows(rows) : kPrefillRows;
+    const uint32_t firstRows = prefillFirstChunkRows(aneFfn ? aneFfn->firstStepRows(rows) : 0);
     const auto full = [&](const PrefillChunk &chunk) {
       return chunk.rows == (chunks.size() == 1 ? firstRows : kPrefillRows);
     };

@@ -49,6 +49,17 @@ inline constexpr uint32_t kPrefillRows = ExecutionLimits::prefillTokenBudget;
 // arrive while it runs wait for the whole command: four chunks read a layer
 // once per 8192 rows and keep both bounded.
 inline constexpr uint32_t kPrefillGroupChunks = 4;
+
+// The rows a prefill command's first chunk holds: the rows its Neural Engine
+// split's first step runs (`aneFirstRows`, ops::AneFfn::firstStepRows of the
+// command's rows; 0 without a split), and a chunk's budget without one --
+// never past the budget, whatever the split's first step runs: a spilled-K/V
+// command holds its group's chunks of rows (kPrefillGroupChunks), and a
+// split that cannot take a command that wide takes none of it, so its
+// command's chunks each hold a chunk's rows.
+[[nodiscard]] inline uint32_t prefillFirstChunkRows(uint32_t aneFirstRows) noexcept {
+  return aneFirstRows ? std::min(aneFirstRows, kPrefillRows) : kPrefillRows;
+}
 inline constexpr uint32_t kTileRows = kv::kPageTokens;
 inline constexpr uint32_t kDraftCacheStride = ExecutionLimits::draftContextTokens;
 inline constexpr uint32_t kMaximumPageTableEntries =

@@ -1692,7 +1692,13 @@ AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &
   model.units = ops::AneFfn::units(*layers);
   model.layers = static_cast<uint32_t>(layers->size());
   model.plannedBytes = [layers](uint32_t aneUnits) {
-    return ops::AneFfn::plannedBytes(*layers, {aneUnits, aneUnits});
+    // The plan holds a share's row scales only for the kinds of command the
+    // split takes (Shares): a model whose layers queue more two-step
+    // evaluations than the engine holds in flight (AneFfn::fits) takes
+    // one-step commands only -- its startup builds no two-step share
+    // (AneFfnStartup) -- so none is reserved for it.
+    const bool twoSteps = ops::AneFfn::fits(static_cast<uint32_t>(layers->size()), ops::AneFfn::Steps::Two);
+    return ops::AneFfn::plannedBytes(*layers, {aneUnits, twoSteps ? aneUnits : 0});
   };
   const auto on = [&backend, &loaded, &operators, format, buffers = timing.buffers](const AneFfnTiming::Use &use) {
     if (buffers)

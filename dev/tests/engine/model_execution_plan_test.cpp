@@ -957,6 +957,31 @@ void checkUnsizedProjection() {
   }, "invalid model runtime geometry", "a target projection without sizes reached arena sizing");
 }
 
+// A prefill command's first chunk never passes a chunk's budget
+// (prefillFirstChunkRows): a spilled-K/V command holds its group's chunks of
+// rows (checkSpilledKvGeometry), and the Neural Engine's split takes a
+// command that wide whole -- one step holds no more rows than the budget
+// (ops::AneFfn::kMaximumRows), so its first step's rows are the command's
+// own (AneFfn::firstStepRows) -- so the command's first chunk holds a
+// chunk's rows like the rest, and none of them reaches QwenTarget::
+// prefillStep's refusal of a chunk past the budget.
+void checkAneFirstChunkRows() {
+  const auto flash = loadedModel<model::Qwen4ExpWeights>();
+  const auto spilled = model::RuntimeGeometry::from(flash, kv::Format::Int8, ops::GdnStateFormat::Float32,
+                                                    model::StreamedParts::loaded(flash, true));
+  const uint32_t commandRows = model::commandLimits(spilled, 0).commandRows;
+  require(commandRows == model::kPrefillGroupChunks * model::kPrefillRows,
+          "a spilled-K/V command does not hold its group's chunks of rows");
+  // Without a split a chunk's budget; a two-step split's first step's half of
+  // a command's; a one-step split's whole command's.
+  require(model::prefillFirstChunkRows(0) == model::kPrefillRows &&
+              model::prefillFirstChunkRows(model::kPrefillRows / 2) == model::kPrefillRows / 2 &&
+              model::prefillFirstChunkRows(model::kPrefillRows) == model::kPrefillRows,
+          "a prefill's first chunk does not hold the rows its split's first step runs within a chunk's budget");
+  require(model::prefillFirstChunkRows(commandRows) <= model::kPrefillRows,
+          "the first chunk of a spilled-K/V command the split takes whole holds more than a chunk's rows");
+}
+
 // The target layers the draft reads are the target's, ascending: arena
 // sizing refuses a draft reading past the last one or one twice.
 void checkCaptureLayers() {
@@ -1182,6 +1207,7 @@ int main() {
     checkYarnGeometry();
     checkIndexTables();
     checkSpilledKvGeometry();
+    checkAneFirstChunkRows();
     checkArenasWithoutGdnLayers();
     checkDenseHalves();
     checkPrefillInt8Scratch();
