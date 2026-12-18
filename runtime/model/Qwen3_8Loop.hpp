@@ -44,13 +44,14 @@ struct Qwen3_8Layout;
 inline constexpr std::string_view kLoopResManifest = "adapter_config.json";
 inline constexpr std::string_view kLoopResWeights = "adapter.safetensors";
 
-// The router's query's low rank, a whole group of the float kernels' 8.
-inline constexpr uint32_t kLoopResQueryRank = 128;
-// The most sources a site reads: the prelude, the pass before's superblocks
-// and this pass's own, of the loops the engine serves (two passes), the
-// bound the route kernel's logits scratch takes
-// (metal/abi/LoopRes.h's LOOP_RES_MAXIMUM_SOURCES).
-inline constexpr uint32_t kLoopResMaximumSources = 1 + 2 * (64 / 4);
+// The most sources a site reads, the bound the route kernel's logits scratch
+// and the sites' tables take (metal/abi/LoopRes.h's
+// LOOP_RES_MAXIMUM_SOURCES). A loop needs the prelude's output, a superblock
+// of every pass before at its window, and this pass's earlier ones -- 1 +
+// passes * superblocks at the most, of the loop's span in the family's
+// attention period; a loop whose sites need more is refused at plan time,
+// naming what its manifest asks for.
+inline constexpr uint32_t kLoopResMaximumSources = 33;
 static_assert(kLoopResMaximumSources == LOOP_RES_MAXIMUM_SOURCES,
               "the bank's bound is the route kernel's");
 
@@ -68,11 +69,13 @@ struct LoopResSources final {
 };
 
 // What the adapter's image holds, derived from its loop and its weights at
-// plan time: the site count, the heads its rel_bias names, the k_loop rows it
-// holds -- the prelude's and every pass's superblocks' -- and the rows of
-// each site's rel_bias, whose columns agree with its safetensors' k_loop.
+// plan time: the site count, the query's low rank its manifest names, the
+// heads its rel_bias names, the k_loop rows it holds -- the prelude's and
+// every pass's superblocks' -- and the rows of each site's rel_bias, whose
+// columns agree with its safetensors' k_loop.
 struct LoopResPlan final {
   uint32_t sites = 0;
+  uint32_t rank = 0;
   uint32_t heads = 0;
   uint32_t keys = 0;
   uint32_t keyRows = 0;

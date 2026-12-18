@@ -34,6 +34,12 @@ struct Qwen3_8Layout final : QwenHybridLayout {
   uint32_t loopFirstLayer = 0;
   uint32_t loopEndLayer = 0;
   uint32_t loopPasses = 1;
+  // The router the loop's adapter runs between its applications, of the
+  // adapter's manifest: its query's low rank and the heads its routes mix
+  // over, which the layout's steps size their scratch by and its plan checks
+  // its weights against. Without a loop both are none.
+  uint32_t loopQueryRank = 0;
+  uint32_t loopHeads = 0;
 
   // Qwen3.8-27B's, its first family (kFamilies).
   constexpr Qwen3_8Layout()
@@ -78,15 +84,21 @@ struct Qwen3_8Layout final : QwenHybridLayout {
   // A LoopRes adapter runs its mixers at the superblocks its
   // fullAttentionPeriod bounds, which the span's whole periods give.
   [[nodiscard]] constexpr bool loopFits(uint32_t first, uint32_t end, uint32_t passes) const noexcept {
-    return !looped() && passes >= 2 && first < end && end <= layers && first < 64 && fullAttentionPeriod &&
+    return !looped() && passes >= 2 && first < end && end <= layers && fullAttentionPeriod &&
            (end - first) % fullAttentionPeriod == 0;
   }
-  [[nodiscard]] constexpr Qwen3_8Layout withLoop(uint32_t first, uint32_t end, uint32_t passes) const noexcept {
+  // The layout of a loop of layers first to end - 1 over `passes` passes whose
+  // adapter routes with `queryRank` low-rank query rows a head's `heads` of
+  // them: the router's shape the manifest names, which nothing else holds.
+  [[nodiscard]] constexpr Qwen3_8Layout withLoop(uint32_t first, uint32_t end, uint32_t passes,
+                                                 uint32_t queryRank, uint32_t heads) const noexcept {
     Qwen3_8Layout looped = *this;
     looped.layers = layers + (passes - 1) * (end - first);
     looped.loopFirstLayer = first;
     looped.loopEndLayer = end;
     looped.loopPasses = passes;
+    looped.loopQueryRank = queryRank;
+    looped.loopHeads = heads;
     return looped;
   }
   // The layout its weights load as: its own without the loop.
@@ -95,6 +107,7 @@ struct Qwen3_8Layout final : QwenHybridLayout {
     base.layers = weightLayers();
     base.loopFirstLayer = base.loopEndLayer = 0;
     base.loopPasses = 1;
+    base.loopQueryRank = base.loopHeads = 0;
     return base;
   }
 };

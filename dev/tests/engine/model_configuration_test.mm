@@ -1899,13 +1899,14 @@ void testLoopResAdapter(const std::filesystem::path &fixtures) {
            {R"("loop_end": 48)", R"("loop_end": 47)", "does not fit"},
            {R"("loop_start": 16)", R"("loop_start": 0)", "no prelude"},
            {R"("loop_start": 16)", R"("loop_start": 18)", "does not fit"},
+           {R"("mixer_type": "loopres")", R"("mixer_type": "lora")", "mixer_type mismatch"},
            {R"("superblock")", R"("layer")", "granularity mismatch"},
            {R"("loopres_include_prelude": true)", R"("loopres_include_prelude": false)", "must be true"},
            {R"("loopres_exit_attn": true)", R"("loopres_exit_attn": false)", "must be true"},
            {R"("per_pass_lora": false)", R"("per_pass_lora": true)", "must be false"},
-           {R"("loopres_query_rank": 128)", R"("loopres_query_rank": 64)", "loopres_query_rank mismatch"},
-           {R"("loopres_num_heads": 8)", R"("loopres_num_heads": 16)", "loopres_num_heads mismatch"},
-           {R"("loopres_window": 2)", R"("loopres_window": 3)", "loopres_window must be at most 2"},
+           {R"("loopres_query_rank": 128)", R"("loopres_query_rank": 7)", "whole group of the float kernels' 8"},
+           {R"("loopres_num_heads": 8)", R"("loopres_num_heads": 16)", "splits no route kernel"},
+           {R"("loopres_window": 2)", R"("loopres_window": 3)", "must be under its max_loops"},
            {R"("lora_rank": 0)", R"("lora_rank": 16)", "lora_rank mismatch"},
            {R"("state_policy": "A_FULL")", R"("state_policy": "A_QUANT")", "state_policy must be A_FULL"},
            {R"("max_loops": 3)", R"("max_loops": 1)", "max_loops is under"}})
@@ -1935,6 +1936,39 @@ void testLoopResAdapter(const std::filesystem::path &fixtures) {
     total += table.count;
   }
   require(tables && total == 117, "the LoopRes sites' source tables are the oracle's");
+  // A manifest of another loop's shape, nothing of the family's own: layers
+  // 8 to 24 twice, 64-rank queries, a window of one pass. Everything the
+  // descriptor derives follows it -- the applications, KV and state, the
+  // draft's remapped layers and the sites' tables -- with the rank and heads
+  // the manifest names carried to the layout's plan.
+  const auto shaped = [&] {
+    std::string manifest(kLoopResManifest);
+    for (const auto &[from, to] : std::initializer_list<std::array<std::string_view, 2>>{
+             {R"("loop_start": 16)", R"("loop_start": 8)"},
+             {R"("loop_end": 48)", R"("loop_end": 24)"},
+             {R"("loopres_query_rank": 128)", R"("loopres_query_rank": 64)"},
+             {R"("loopres_window": 2)", R"("loopres_window": 1)"}})
+      manifest.replace(manifest.find(from), from.size(), to);
+    test::writeFile(adapter.path() / "adapter_config.json", manifest);
+    test::writeFile(adapter.path() / "adapter.safetensors", "weights");
+    return model::withLoopResAdapter(base, adapter.path());
+  }();
+  const auto &other = std::get<model::Qwen3_8Layout>(shaped.target);
+  constexpr std::array<uint32_t, 5> otherLastPass{5, 35, 49, 63, 77};
+  require(shaped.valid() && other.layers == 80 && other.weightLayers() == 64 &&
+              other.loopQueryRank == 64 && other.loopHeads == 8 &&
+              shaped.targetKvLayout.attentionLayers == 20 && shaped.stateLayout.target.layers == 60 &&
+              std::ranges::equal(shaped.draft.targetLayerIds(), otherLastPass),
+          "a LoopRes adapter of another loop's shape made another descriptor");
+  const std::vector<model::LoopResSources> otherSources = model::loopResSources(other);
+  bool otherTables = otherSources.size() == 5;
+  uint32_t otherTotal = 0;
+  for (uint32_t site = 0; otherTables && site < otherSources.size(); ++site) {
+    const model::LoopResSources &table = otherSources[site];
+    otherTables = table.count == 5 + site && table.current() == (site == 4 ? 8 : 4 + site);
+    otherTotal += table.count;
+  }
+  require(otherTables && otherTotal == 35, "the other shape's source tables are its loop's");
 }
 
 // A root's LoRA adapter is a plain PEFT LoRA, whose rank and scale the

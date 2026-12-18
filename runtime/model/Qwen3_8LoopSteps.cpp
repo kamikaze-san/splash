@@ -18,7 +18,7 @@ Qwen3_8LoopSteps::Qwen3_8LoopSteps(const Qwen3_8Layout &layout, const QwenTarget
     : backend_(backend), prefillChunks_(prefillChunks), prefillRows_(kBudgetRows),
       decodeRows_(decodeStorageRows(geometry.lanes)),
       bankRowBytes_(uint64_t{loopResBankSlots(layout)} * layout.hiddenSize * sizeof(uint16_t)),
-      lowRowBytes_(kLoopResQueryRank * sizeof(uint16_t)),
+      lowRowBytes_(uint64_t{layout.loopQueryRank} * sizeof(uint16_t)),
       queryRowBytes_(uint64_t{layout.hiddenSize} * sizeof(float)) {
   // Each chunk holds up to a whole budget's rows (Runtime's preparePrefill
   // fills every chunk to kBudgetRows), which its bank must hold; the query's
@@ -41,15 +41,17 @@ QwenTargetScratchBytes Qwen3_8LoopSteps::scratchBytes(const Qwen3_8Layout &layou
                                                      uint32_t prefillChunks) {
   if (!layout.looped()) return {};
   if (!prefillChunks) return {};
+  if (!layout.loopQueryRank)
+    throw std::invalid_argument("a looped dense layout carries no router query rank");
   const uint32_t rows = kBudgetRows;
   const uint64_t bank = uint64_t{loopResBankSlots(layout)} * layout.hiddenSize * sizeof(uint16_t);
   const uint64_t prefill =
       alignUp(bank * rows) * prefillChunks +
-      alignUp(kLoopResQueryRank * sizeof(uint16_t) * rows) +
+      alignUp(uint64_t{layout.loopQueryRank} * sizeof(uint16_t) * rows) +
       alignUp(uint64_t{layout.hiddenSize} * sizeof(float) * rows);
   const uint32_t decodeRows = decodeStorageRows(geometry.lanes);
   const uint64_t decode = alignUp(bank * decodeRows) +
-                          alignUp(kLoopResQueryRank * sizeof(uint16_t) * decodeRows) +
+                          alignUp(uint64_t{layout.loopQueryRank} * sizeof(uint16_t) * decodeRows) +
                           alignUp(uint64_t{layout.hiddenSize} * sizeof(float) * decodeRows);
   return {prefill, decode};
 }

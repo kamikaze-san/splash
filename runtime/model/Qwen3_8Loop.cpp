@@ -24,6 +24,8 @@ LoopResSpan loopResSpan(const Qwen3_8Layout &layout) {
   const LayerLoop loop = layout.loop();
   if (!layout.looped() || !layout.fullAttentionPeriod || loop.loopLayers() % layout.fullAttentionPeriod)
     throw WeightStoreError("a LoopRes adapter loads for a layout whose loop holds whole superblocks");
+  if (!layout.loopQueryRank)
+    throw WeightStoreError("a looped layout carries no router query rank");
   const uint32_t superblocks = loop.loopLayers() / layout.fullAttentionPeriod;
   return {superblocks, 1 + loop.passes * superblocks};
 }
@@ -56,7 +58,12 @@ std::vector<LoopResSources> loopResSources(const Qwen3_8Layout &layout) {
     const uint32_t same = std::min(site, superblocks);
     for (uint32_t earlier = 0; earlier < same; ++earlier)
       addSource(table, 1 + superblocks + earlier, 1 + superblocks + earlier, 1 + earlier);
-    if (table.count > kLoopResMaximumSources || table.current() >= bankSlots)
+    if (table.count > kLoopResMaximumSources)
+      throw WeightStoreError("a LoopRes loop of " + std::to_string(bankSlots - 1) +
+                             " superblocks over " + std::to_string(layout.loopPasses) +
+                             " passes reads " + std::to_string(table.count) + " sources a site, over the " +
+                             std::to_string(kLoopResMaximumSources) + " its kernels bound");
+    if (table.current() >= bankSlots)
       throw WeightStoreError("a LoopRes site reads more sources than its bank holds");
   }
   return tables;
@@ -152,11 +159,19 @@ LoopResPlan planConstants(const SafetensorsCheckpoint &checkpoint, const Qwen3_8
     throw WeightStoreError("the loop adapter's rel_bias does not match its k_loop");
   LoopResPlan plan;
   plan.sites = span.superblocks + 1;
+  plan.rank = layout.loopQueryRank;
   plan.heads = static_cast<uint32_t>(biases.shape[1]);
   plan.keys = readRows;
   plan.keyRows = static_cast<uint32_t>(keys.shape[0]);
+  if (plan.heads != layout.loopHeads)
+    throw WeightStoreError("the loop adapter's rel_bias holds " + std::to_string(plan.heads) +
+                           " heads, not the " + std::to_string(layout.loopHeads) +
+                           " its manifest names");
   if (layout.hiddenSize % plan.heads)
     throw WeightStoreError("the loop adapter's heads do not divide the target's hidden size");
+  if (!plan.rank || plan.rank % 8)
+    throw WeightStoreError("the loop adapter's query rank " + std::to_string(plan.rank) +
+                           " is not a whole group of the float kernels' 8");
   return plan;
 }
 
@@ -168,8 +183,8 @@ gguf::Image planImage(const SafetensorsCheckpoint &checkpoint, const Qwen3_8Layo
   b.norm("loopres.norm_key.weight", hidden);
   b.norm("loopres.norm_query.weight", hidden);
   for (uint32_t site = 0; site < plan.sites; ++site) {
-    b.projection("loopres.A_q." + std::to_string(site), kLoopResQueryRank, hidden);
-    b.projection("loopres.B_q." + std::to_string(site), hidden, kLoopResQueryRank);
+    b.projection("loopres.A_q." + std::to_string(site), plan.rank, hidden);
+    b.projection("loopres.B_q." + std::to_string(site), hidden, plan.rank);
   }
   // k_loop's and w_pseudo's first rows: the two passes the engine serves
   // read no more of them.
@@ -211,8 +226,8 @@ LoopResWeights readQwen3_8Loop(WeightFile &file, const LoopResPlan &plan, const 
   loop.queryDown.reserve(plan.sites);
   loop.queryUp.reserve(plan.sites);
   for (uint32_t site = 0; site < plan.sites; ++site) {
-    loop.queryDown.push_back(readProjection(file, kLoopResQueryRank, hidden, "loop-query-down"));
-    loop.queryUp.push_back(readProjection(file, hidden, kLoopResQueryRank, "loop-query-up"));
+    loop.queryDown.push_back(readProjection(file, plan.rank, hidden, "loop-query-down"));
+    loop.queryUp.push_back(readProjection(file, hidden, plan.rank, "loop-query-up"));
   }
   loop.kLoop = file.section(uint64_t{plan.keys} * hidden * sizeof(float), "loop-k-loop");
   loop.relBias =

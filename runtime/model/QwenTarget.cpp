@@ -729,7 +729,7 @@ private:
     const LoopResSources &table = adapter.sites[*site];
     const LoopResScratch &h = step.scratch;
     const QwenTargetPrefillBuffers &b = step.buffers;
-    const uint32_t hidden = geometry_.hiddenSize, rows = step.rows, rank = kLoopResQueryRank;
+    const uint32_t hidden = geometry_.hiddenSize, rows = step.rows, rank = adapter.plan.rank;
     const auto segment = [](const ops::Projection &projection) -> const ops::QuantizedSegment & {
       return projection.blocks().segments.front();
     };
