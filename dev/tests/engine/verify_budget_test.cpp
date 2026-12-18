@@ -379,7 +379,11 @@ StepCosts measuredTable(std::span<const uint32_t> classes, uint32_t mostRows, bo
 }
 
 // The classes of the projection tiles and heights of Qwen3.8-27B's plans
-// (ExecutionPlans::decodeRowClasses on an Apple9 GPU).
+// (ExecutionPlans::decodeRowClasses on an Apple9 GPU: the column tile's
+// kernel sets hold its rows 1-2 and 3, the register tile's table tiles the
+// rows past them, {1, 3, 4, 9, 17, 25, 33, 49}). The table below keeps seven
+// of them, one of fewer rows than its tile's height among them, for the
+// points the mechanics take; its classes need not be a device's.
 constexpr uint32_t kClasses[] = {1, 3, 9, 17, 25, 33, 49};
 
 // A rising table measures each class of more than one row at its first rows
