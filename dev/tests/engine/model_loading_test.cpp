@@ -2111,6 +2111,25 @@ void testLoopedPassWeights(MetalBackend &backend, const std::filesystem::path &r
             bound = bound && layer == &weights.layers[weight];
     }
     require(bound, "a looped target did not bind its later passes to the copy's layers");
+    // The Neural Engine's FFN split runs the target's applications in its
+    // order, the copy's layers where the adapter has them and the target's
+    // own where it does not (aneFfnLayers): the split of a looped target
+    // holds its applications, a plain target's its layers.
+    const auto splitRunsApplications = [&](const Qwen3_8Weights &looped) {
+        const model::LoadedModel loaded{.target = looped};
+        const std::vector<ops::SwiGluProjections> split = model::aneFfnLayers(loaded);
+        if (split.size() != loop.applications()) return false;
+        for (uint32_t application = 0; application < split.size(); ++application) {
+            const splash::model::Qwen3_8LayerWeights *layer =
+                splash::model::loopApplicationWeights(looped, application);
+            if (split[application].gate != &layer->gateProjection || split[application].up != &layer->upProjection ||
+                split[application].down != &layer->downProjection)
+                return false;
+        }
+        return true;
+    };
+    require(splitRunsApplications(weights),
+            "a looped target's Neural Engine split did not run its applications over the copy's layers");
     // A loop without pass weights (a plain adapter) loads its adapter alone
     // and binds every application -- the later passes' among them -- to the
     // target's own layer structs, the second pass over the same structs as
@@ -2127,6 +2146,8 @@ void testLoopedPassWeights(MetalBackend &backend, const std::filesystem::path &r
                      segmentFormats(layer->downProjection) == std::vector<uint32_t>{af4};
     }
     require(plainBound, "a loop without pass weights did not bind every application to the base weights");
+    require(splitRunsApplications(plain),
+            "a looped target without pass weights did not run its applications on its Neural Engine split");
     // The copy's images count in the weights the memory plan audits: the
     // load that read them allocated their bytes above the one that did not.
     require(weights.actualAllocatedBytes >= plain.actualAllocatedBytes + planned &&

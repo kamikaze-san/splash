@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <variant>
 #include <vector>
 
 namespace splash::model {
@@ -139,8 +140,17 @@ struct RuntimeGeometry final {
     if (parts.experts || parts.kv) {
       result.prefillChunks = kPrefillGroupChunks;
     } else if (result.target.ffnKind != QwenFfnKind::SparseMoe) {
-      result.prefillChunks = 2;
-      result.prefillChunkRows = kPrefillRows / 2;
+      // A looped dense target's prefill commands hold one chunk, the whole
+      // rows of a command: its layers' applications outnumber the Neural
+      // Engine's in-flight evaluations over a command of more chunks
+      // (AneFfn::fits, aneFfnLayers), so its FFN split -- which its
+      // applications run, one a whole command -- takes each chunk alone,
+      // and its loop's bank is one chunk's with them.
+      const auto *looped = std::get_if<Qwen3_8Layout>(&descriptor.target);
+      if (!(looped && looped->looped())) {
+        result.prefillChunks = 2;
+        result.prefillChunkRows = kPrefillRows / 2;
+      }
     }
     if (!result.target.valid() || !result.draft.stateLayout().valid() ||
         (parts.kv && !result.target.kvLayout.spillable()) ||

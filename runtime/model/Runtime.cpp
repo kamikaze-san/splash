@@ -5391,26 +5391,38 @@ ModelTelemetry Runtime::telemetry() const noexcept {
 }
 
 namespace {
-// Whether a target's dense FFNs may split onto the Neural Engine: a looped
-// dense target's stay on the GPU, whose applications read their layers again
-// (model/Qwen3_8Loop.hpp).
-bool aneFfnEligible(const Qwen3_8Weights &weights) { return !weights.layout.looped(); }
-template <class Weights> bool aneFfnEligible(const Weights &) { return true; }
+// The FFNs the Neural Engine's split runs, in the order a prefill command
+// runs them: a target's layers', and a looped Qwen3.8-27B's applications',
+// which read its weight layers again over the loop's passes -- the pass
+// weights' where its adapter has them, the target's own where it does not
+// (loopApplicationWeights) -- so the split's layers are its target's
+// applications, at the price their count sets: a looped target's
+// applications outnumber the two-step command's in-flight evaluations
+// (AneFfn::fits), so its split takes each command whole, in one step, whose
+// chunk a prefill command holds alone (RuntimeGeometry::prefillChunks).
+template <class Weights>
+std::vector<ops::SwiGluProjections> aneFfnLayersOf(const Weights &weights) {
+  std::vector<ops::SwiGluProjections> layers;
+  for (const auto &layer : weights.layers) {
+    const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);
+    if (!dense) return std::vector<ops::SwiGluProjections>{};
+    layers.push_back(*dense);
+  }
+  return layers;
+}
+std::vector<ops::SwiGluProjections> aneFfnLayersOf(const Qwen3_8Weights &weights) {
+  std::vector<ops::SwiGluProjections> layers;
+  for (uint32_t application = 0; application < weights.layout.loop().applications(); ++application) {
+    const std::optional<ops::SwiGluProjections> dense = denseFfn(*loopApplicationWeights(weights, application));
+    if (!dense) return std::vector<ops::SwiGluProjections>{};
+    layers.push_back(*dense);
+  }
+  return layers;
+}
 } // namespace
 
 std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
-  return std::visit(
-      [](const auto &weights) {
-        if (!aneFfnEligible(weights)) return std::vector<ops::SwiGluProjections>{};
-        std::vector<ops::SwiGluProjections> layers;
-        for (const auto &layer : weights.layers) {
-          const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);
-          if (!dense) return std::vector<ops::SwiGluProjections>{};
-          layers.push_back(*dense);
-        }
-        return layers;
-      },
-      model.target);
+  return std::visit([](const auto &weights) { return aneFfnLayersOf(weights); }, model.target);
 }
 
 void withPrefillArena(

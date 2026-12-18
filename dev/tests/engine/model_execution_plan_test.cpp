@@ -917,6 +917,16 @@ void checkDenseHalves() {
               model::commandLimits(dense, 0).commandRows == model::kPrefillRows && moe.prefillChunks == 1 &&
               model::commandLimits(moe, 0).commandRows == model::kPrefillRows,
           "a dense target's commands are not two chunks of half the rows, or a MoE target's not one");
+  // A looped target's commands hold one whole chunk: its layers' applications
+  // outnumber the Neural Engine's in-flight evaluations over a command of
+  // two chunks (ops::AneFfn::fits over aneFfnLayers), so its FFN split takes
+  // each command whole, and its loop's bank is one chunk's.
+  const auto looped = model::RuntimeGeometry::from(
+      loadedModel<model::Qwen3_8Weights>(model::Qwen3_8Layout{}.withLoop(16, 48, 2, 128, 8)), kv::Format::Int8,
+      ops::GdnStateFormat::Float32);
+  require(looped.prefillChunks == 1 && looped.prefillChunkRows == model::kPrefillRows &&
+              model::commandLimits(looped, 0).commandRows == model::kPrefillRows,
+          "a looped target's commands are not one whole chunk");
   DeviceCapabilities device;
   device.appleGpuFamily = 10;
   device.gpuCoreCount = 20;
