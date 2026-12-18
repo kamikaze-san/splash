@@ -29,6 +29,13 @@ MANIFEST = "adapter_config.json"
 WEIGHTS = "adapter.safetensors"
 FILES = (MANIFEST, WEIGHTS)
 
+# The loop's later passes' weights: an optional manifest key naming a
+# subfolder of the adapter's own, an MLX-style safetensors checkpoint of the
+# loop's weight layers which the engine binds to every pass after the first
+# (out/PER_PASS_WEIGHTS.md).
+PASS_WEIGHTS = "loopres_pass_weights"
+CHECKPOINTS = ("model.safetensors", "model.safetensors.index.json")
+
 # The base config's file, and the section a config that holds both a text
 # and a vision model keeps its text model's values under.
 CONFIG = "config.json"
@@ -221,6 +228,29 @@ def _whole_lora_rank(manifest, key, expected):
         )
 
 
+def _pass_weights(folder, manifest):
+    """The folder the manifest's loopres_pass_weights names, checked as the
+    engine's descriptor checks it: an optional subfolder of the adapter's own
+    holding an MLX-style safetensors checkpoint of the loop's weight layers,
+    which every pass after the first binds (out/PER_PASS_WEIGHTS.md). None
+    where the manifest names none; the engine's own load checks the
+    checkpoint's tensors."""
+    name = manifest.get(PASS_WEIGHTS)
+    if name is None:
+        return None
+    if not isinstance(name, str) or not name or "/" in name or ".." in name:
+        raise ModelError(
+            f"the LoopRes adapter's {MANIFEST} names {PASS_WEIGHTS} {name!r}, "
+            "which is not a folder of its own"
+        )
+    directory = Path(folder) / name
+    if not any((directory / checkpoint).is_file() for checkpoint in CHECKPOINTS):
+        raise ModelError(
+            f"the LoopRes adapter's {PASS_WEIGHTS} folder {name} holds no checkpoint"
+        )
+    return directory
+
+
 def tensors(loop):
     """The tensors the router's safetensors holds, BF16 each, by name and
     shape: the low-rank queries (A_q, B_q) a site, its per-pass keys and
@@ -261,6 +291,7 @@ def validate(folder, root):
         raise ModelError(f"the LoopRes adapter's {MANIFEST} is not JSON: {error}") from None
     if not isinstance(manifest, dict):
         raise ModelError(f"the LoopRes adapter's {MANIFEST} must be an object")
+    _pass_weights(folder, manifest)
     return _validate_weights(folder / WEIGHTS, _loop(manifest, _text_config(root)))
 
 

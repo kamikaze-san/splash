@@ -310,6 +310,30 @@ class LoopResAdapterTest(unittest.TestCase):
             loopres.validate(self.folder, self.root)
         self.assertIn("truncated", str(caught.exception))
 
+    def test_the_loopres_pass_weights_folder_is_checked(self):
+        """The loop's later passes' weights (out/PER_PASS_WEIGHTS.md): an
+        optional loopres_pass_weights key naming a subfolder of the adapter's
+        own holding an MLX-style checkpoint of the loop's layers. A manifest
+        without the key serves as before; one whose folder holds a checkpoint
+        serves; one naming a folder without one, a path that leaves the
+        adapter's, or a value of another type, is refused naming the key."""
+        manifest = json.loads((SABI / loopres.MANIFEST).read_text())
+        self.assertEqual(loopres.validate(self.adapter(manifest=manifest), self.root), 2)
+        manifest[loopres.PASS_WEIGHTS] = "pass-weights"
+        with self.assertRaises(ModelError) as caught:
+            loopres.validate(self.adapter(manifest=manifest), self.root)
+        self.assertIn("no checkpoint", str(caught.exception))
+        pass_folder = self.folder / "pass-weights"
+        pass_folder.mkdir()
+        (pass_folder / "model.safetensors").write_bytes(b"")
+        self.assertEqual(loopres.validate(self.adapter(manifest=manifest), self.root), 2)
+        for value in ("../elsewhere", "nested/folder", 3, True, ""):
+            with self.subTest(value=value):
+                manifest[loopres.PASS_WEIGHTS] = value
+                with self.assertRaises(ModelError) as caught:
+                    loopres.validate(self.adapter(manifest=manifest), self.root)
+                self.assertIn(loopres.PASS_WEIGHTS, str(caught.exception))
+
     def test_a_folder_without_the_manifest_names_no_passes(self):
         """A Qwen4 loop adapter's folder, or any other, is no LoopRes
         adapter: it names no passes, and --loop-adapter serves it as the kind

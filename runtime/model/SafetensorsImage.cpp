@@ -1256,10 +1256,11 @@ ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint) {
   if (checkpoint.find("model.language_model.embed_tokens.weight")) return ModuleNames::Transformers;
   if (checkpoint.find("model.embed_tokens.weight")) return ModuleNames::MlxLm;
   // A partial checkpoint (a loop's later passes' weights) holds no token
-  // table: any tensor of its first layer names its convention as well.
-  if (!checkpoint.names("language_model.model.layers.0.").empty()) return ModuleNames::Mlx;
-  if (!checkpoint.names("model.language_model.layers.0.").empty()) return ModuleNames::Transformers;
-  if (!checkpoint.names("model.layers.0.").empty()) return ModuleNames::MlxLm;
+  // table and may hold no first layer: any tensor of any layer names its
+  // convention as well.
+  if (!checkpoint.names("language_model.model.layers.").empty()) return ModuleNames::Mlx;
+  if (!checkpoint.names("model.language_model.layers.").empty()) return ModuleNames::Transformers;
+  if (!checkpoint.names("model.layers.").empty()) return ModuleNames::MlxLm;
   throw WeightStoreError("the checkpoint holds no token table: language_model.model.embed_tokens, "
                          "model.language_model.embed_tokens or model.embed_tokens");
 }

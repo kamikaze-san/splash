@@ -156,6 +156,14 @@ loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
 [[nodiscard]] GgufTargetPlan ggufTargetPlan(const Qwen3_8Layout &layout);
 [[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Qwen3_8Layout &layout);
 
+// The weights an application of `weights`' looped layout runs: its target's
+// own layer of the first pass and of the layers outside the loop, its pass
+// weights' copy of the same weight layer of every pass after the first
+// (out/PER_PASS_WEIGHTS.md). Throws where a later pass has no copy of its
+// layer.
+[[nodiscard]] const Qwen3_8LayerWeights *loopApplicationWeights(const Qwen3_8Weights &weights,
+                                                                 uint32_t application);
+
 // The dense family's target (makeQwenTarget), whose layout a LoopRes adapter
 // loops, and the step scratch a target of the layout keeps itself: a looped
 // one's bank (model/Qwen3_8Loop.hpp).

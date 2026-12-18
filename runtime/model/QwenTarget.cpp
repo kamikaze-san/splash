@@ -620,10 +620,15 @@ public:
                   "the layout states the attention its target's layers run");
     const LayerLoop loop = weights_.layout.loop();
     if (weights_.layers.size() != loop.weightLayers || !weights_.loop.has_value() ||
-        !weights_.loop->plan.sites || weights_.loop->sites.size() != weights_.loop->plan.sites)
+        !weights_.loop->plan.sites || weights_.loop->sites.size() != weights_.loop->plan.sites ||
+        (weights_.passWeights && weights_.passWeights->layers.size() != loop.loopLayers()))
       throw std::invalid_argument("Qwen3.8-27B weights do not match their layout's loop");
+    // Each application runs its loop's weight layer's weights: the target's
+    // own of the first pass and the layers outside the loop, the pass
+    // weights' copy of the same weight layer of every pass after the first
+    // (loopApplicationWeights, out/PER_PASS_WEIGHTS.md).
     for (uint32_t application = 0; application < loop.applications(); ++application)
-      applications_.push_back(&weights_.layers[loop.weightLayer(application)]);
+      applications_.push_back(loopApplicationWeights(weights_, application));
     requireLayers(applications_.size(),
                   static_cast<size_t>(std::ranges::count_if(applications_, [](const Qwen3_8LayerWeights *layer) {
                     return std::holds_alternative<QwenAttentionWeights>(layer->mixer);

@@ -4,6 +4,7 @@
 
 #include <cstring>
 #include <map>
+#include <stdexcept>
 
 namespace splash::model {
 namespace {
@@ -52,6 +53,18 @@ void rotateInputs(metal::MetalBackend &backend, Qwen3_8Weights &weights, const G
 const ops::BlockMoeWeights *qwenMoeBlock(const Qwen3_8LayerWeights &) noexcept { return nullptr; }
 std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer) noexcept {
   return ops::SwiGluProjections{&layer.gateProjection, &layer.upProjection, &layer.downProjection};
+}
+
+const Qwen3_8LayerWeights *loopApplicationWeights(const Qwen3_8Weights &weights, uint32_t application) {
+  const LayerLoop loop = weights.layout.loop();
+  const uint32_t layer = loop.weightLayer(application);
+  if (loop.pass(application)) {
+    if (!weights.passWeights || layer - loop.first >= weights.passWeights->layers.size())
+      throw std::invalid_argument("a looped Qwen3.8-27B's pass " + std::to_string(loop.pass(application)) +
+                                  " has no weights of layer " + std::to_string(layer));
+    return &weights.passWeights->layers[layer - loop.first];
+  }
+  return &weights.layers[layer];
 }
 
 GgufTargetPlan ggufTargetPlan(const Qwen3_8Layout &layout) {
