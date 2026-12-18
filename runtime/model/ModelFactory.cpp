@@ -47,11 +47,6 @@ VisionTowerWeights loadVisionWeights(metal::MetalBackend &backend, WeightImages 
 
 namespace {
 
-TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_8Layout &layout,
-                         const QwenTargetFiles &files) {
-  return loadQwen3_8Weights(backend, layout, files);
-}
-
 TargetWeights readTarget(metal::MetalBackend &backend, const Qwen3_6MoeLayout &layout,
                          const QwenTargetFiles &files) {
   return loadQwen3_6MoeWeights(backend, layout, files);
@@ -66,11 +61,18 @@ TargetWeights readTarget(metal::MetalBackend &backend, const Inkling2LoopLayout 
   return loadInkling2LoopWeights(backend, layout, files);
 }
 
-// A family's target, and a looped Qwen4's with its adapter.
+// A family's target, and a looped family's with its adapter.
 template <class Layout>
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &, const ModelDescriptor &, const Layout &layout,
                          const QwenTargetFiles &files) {
   return readTarget(backend, layout, files);
+}
+// The dense family's, with its LoopRes adapter when its descriptor names one.
+TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
+                         const Qwen3_8Layout &layout, const QwenTargetFiles &files) {
+  std::optional<Qwen3_8LoopFiles> adapter;
+  if (descriptor.loopResAdapter) adapter.emplace(backend, images, *descriptor.loopResAdapter, layout);
+  return loadQwen3_8Weights(backend, layout, files, adapter ? &*adapter : nullptr);
 }
 TargetWeights readTarget(metal::MetalBackend &backend, WeightImages &images, const ModelDescriptor &descriptor,
                          const Qwen4ExpLayout &layout, const QwenTargetFiles &files) {

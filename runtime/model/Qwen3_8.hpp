@@ -1,6 +1,7 @@
 #pragma once
 
 #include "LayerLoop.hpp"
+#include "Qwen3_8Loop.hpp"
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
@@ -109,10 +110,29 @@ struct Qwen3_8LayerWeights final {
 [[nodiscard]] const ops::BlockMoeWeights *qwenMoeBlock(const Qwen3_8LayerWeights &layer) noexcept;
 [[nodiscard]] std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer) noexcept;
 
-using Qwen3_8Weights = QwenTargetWeights<Qwen3_8Layout, Qwen3_8LayerWeights>;
+using Qwen3_8WeightsBase = QwenTargetWeights<Qwen3_8Layout, Qwen3_8LayerWeights>;
+
+// Its weights, with a LoopRes adapter's when its layout is looped
+// (model/Qwen3_8Loop.hpp): the router its steps run between the loop's
+// applications.
+struct Qwen3_8Weights final : Qwen3_8WeightsBase {
+  std::optional<LoopResWeights> loop;
+};
 
 [[nodiscard]] Qwen3_8Weights
 loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
-                   const QwenTargetFiles &files);
+                   const QwenTargetFiles &files, Qwen3_8LoopFiles *adapter = nullptr);
+
+// The dense family's target (makeQwenTarget), whose layout a LoopRes adapter
+// loops, and the step scratch a target of the layout keeps itself: a looped
+// one's bank (model/Qwen3_8Loop.hpp).
+[[nodiscard]] std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &weights,
+                                                          const QwenTargetGeometry &geometry,
+                                                          metal::MetalBackend &backend,
+                                                          const ops::ExecutionPlans &operators,
+                                                          uint32_t prefillChunks);
+[[nodiscard]] QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen3_8Layout &layout,
+                                                            const QwenTargetGeometry &geometry,
+                                                            uint32_t prefillChunks, uint64_t tableRowBytes);
 
 } // namespace splash::model

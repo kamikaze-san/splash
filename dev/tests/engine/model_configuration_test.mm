@@ -1917,6 +1917,24 @@ void testLoopResAdapter(const std::filesystem::path &fixtures) {
   const model::ModelDescriptor moe = inspect(mlxModel(fixtures, "qwen3.6-35b-a3b"));
   rejects([&] { static_cast<void>(model::withLoopResAdapter(moe, adapter.path())); }, "a Qwen3.8-27B target alone",
           "a LoopRes adapter over Qwen3.6-35B-A3B was accepted");
+  // The sites' source tables (model::loopResSources): the prelude, the pass
+  // before's superblocks and this pass's own, the current residual last --
+  // at two passes a source's bank slot is its k_loop row, and its rel_bias
+  // column is 1 + its superblock within its pass, 1 + the superblocks after
+  // the prelude's for the pass before.
+  const std::vector<model::LoopResSources> sources = model::loopResSources(layout);
+  bool tables = sources.size() == 9;
+  uint32_t total = 0;
+  for (uint32_t site = 0; tables && site < sources.size(); ++site) {
+    const model::LoopResSources &table = sources[site];
+    tables = table.count == 9 + site && table.current() == (site == 8 ? 16 : 8 + site) && table.slots[0] == 0 &&
+             table.keys[0] == 0 && table.biases[0] == 0;
+    for (uint32_t source = 1; tables && source < table.count; ++source)
+      tables = table.slots[source] == source && table.keys[source] == source &&
+               table.biases[source] == (source <= 8 ? 8 + source : source - 8);
+    total += table.count;
+  }
+  require(tables && total == 117, "the LoopRes sites' source tables are the oracle's");
 }
 
 // A root's LoRA adapter is a plain PEFT LoRA, whose rank and scale the

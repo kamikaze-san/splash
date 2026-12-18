@@ -608,11 +608,22 @@ std::unique_ptr<QwenTarget> makeQwenTarget(const QwenTargetWeights<Layout, Layer
   return std::make_unique<Qwen3_5Target<Layout, Layer>>(weights, geometry, backend, operators);
 }
 
-template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &, const QwenTargetGeometry &,
-                                                    metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
 template std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_6MoeWeights &, const QwenTargetGeometry &,
                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
 template std::unique_ptr<QwenTarget> makeQwenTarget(const FlintWeights &, const QwenTargetGeometry &,
                                                     metal::MetalBackend &, const ops::ExecutionPlans &, uint32_t);
+
+std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &weights, const QwenTargetGeometry &geometry,
+                                           metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
+                                           uint32_t) {
+  if (weights.layout.looped())
+    throw std::invalid_argument("the dense Qwen3.8-27B target does not run its layout's loop yet");
+  return std::make_unique<Qwen3_5Target<Qwen3_8Layout, Qwen3_8LayerWeights>>(weights, geometry, backend, operators);
+}
+
+QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen3_8Layout &, const QwenTargetGeometry &, uint32_t,
+                                               uint64_t) {
+  return {};
+}
 
 } // namespace splash::model

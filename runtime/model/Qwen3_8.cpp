@@ -54,7 +54,12 @@ std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer)
 }
 
 Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
-                                  const QwenTargetFiles &files) {
+                                  const QwenTargetFiles &files, Qwen3_8LoopFiles *adapter) {
+  if (layout.looped() != (adapter != nullptr))
+    throw WeightStoreError("a looped Qwen3.8-27B layout loads with its LoopRes adapter, and only it");
+  // Its weight layers load as a layout without a loop does; the weights keep
+  // the layout its target runs.
+  const Qwen3_8Layout weightLayout = layout.weightLayout();
   const auto readFfn = [&](WeightFile &file, Qwen3_8LayerWeights &layer, const BlockTargetFormat &format, uint32_t) {
     layer.gateProjection =
         format.projection(file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
@@ -64,9 +69,16 @@ Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout la
         format.projection(file, layout.hiddenSize, layout.intermediateSize, "mlp-down");
   };
   Qwen3_8Weights weights = loadQwenTarget<Qwen3_8Weights>(
-      backend, layout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
-        return readQwenTargetWeights<Qwen3_8Weights>(layout, loader, format, readFfn);
+      backend, weightLayout, files, [&](auto &loader, const BlockTargetFormat &format, const MoeExperts &) {
+        Qwen3_8Weights result =
+            readQwenTargetWeights<Qwen3_8Weights>(weightLayout, loader, format, readFfn);
+        result.layout = layout;
+        return result;
       });
+  if (adapter) {
+    WeightFile file = adapter->open();
+    weights.loop = readQwen3_8Loop(file, adapter->plan(), layout);
+  }
   if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
     if (const std::optional<GgufRotation> &rotation = gguf->get().rotation()) rotateInputs(backend, weights, *rotation);
   return weights;

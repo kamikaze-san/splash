@@ -81,7 +81,7 @@ struct QwenTargetWeightsBase {
 
 // The weights of a Qwen target of Layout, whose layers the family keeps in
 // Layer, and the norm the head reads its last layer's output through.
-template <class Layout, class Layer> struct QwenTargetWeights final : QwenTargetWeightsBase {
+template <class Layout, class Layer> struct QwenTargetWeights : QwenTargetWeightsBase {
   Layout layout;
   std::vector<Layer> layers;
   ops::NormWeights finalNorm;
@@ -888,6 +888,14 @@ private:
 // has no table to stream).
 template <class Layout, class Layer>
 [[nodiscard]] std::unique_ptr<QwenTarget> makeQwenTarget(const QwenTargetWeights<Layout, Layer> &weights,
+                                                         const QwenTargetGeometry &geometry,
+                                                         metal::MetalBackend &backend,
+                                                         const ops::ExecutionPlans &operators,
+                                                         uint32_t prefillChunks);
+// The dense family's own weights (model/Qwen3_8.hpp), whose layout a LoopRes
+// adapter loops: its target runs their applications.
+struct Qwen3_8Weights;
+[[nodiscard]] std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &weights,
                                                          const QwenTargetGeometry &geometry,
                                                          metal::MetalBackend &backend,
                                                          const ops::ExecutionPlans &operators,

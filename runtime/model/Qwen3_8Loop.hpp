@@ -8,13 +8,13 @@
 // superblock of every pass after the first, and at the loop's exit, the
 // router replaces the residual with a softmax mixture over a bank of earlier
 // residuals (kernels/shared/loopres.metal):
-//  - the bank, one slot per source: the prelude's output (slot 0), each
-//    pass-1 superblock's output, each pass-2 superblock's routed output,
-//    each stored raw bf16 beside its Gemma RMSNorm in fp32 (normBank),
-//    computed once as it is inserted;
+//  - the bank, one slot per source, each stored raw bf16: the prelude's
+//    output (slot 0), each pass-1 superblock's output, each pass-2
+//    superblock's routed output; the route kernel computes each source's
+//    Gemma RMSNorm from the bank as it reads it;
 //  - the route: q = w_pseudo[pass] + B_q(silu(A_q(RMSNorm_q(h)))), h the
 //    residual entering the site; per head, logits over the site's sources
-//    (q . (normBank + k_loop) * head_dim^-0.5 + rel_bias), softmax, and the
+//    (q . (norm(bank) + k_loop) * head_dim^-0.5 + rel_bias), softmax, and the
 //    mixture of the raw bank values, fp32, stored bf16.
 // The math is tested in the round's oracle (out/loopres_oracle.py, whose
 // tests pin the source tables); the weights load as one image,
@@ -43,25 +43,34 @@ struct Qwen3_8Layout;
 inline constexpr std::string_view kLoopResManifest = "adapter_config.json";
 inline constexpr std::string_view kLoopResWeights = "adapter.safetensors";
 
-// The router's constants: the query's low rank (a whole group of the float
-// kernels' 8) and the most sources a site reads — the prelude, every earlier
-// pass's superblocks and this pass's own — of the loops the engine serves:
-// two passes and a window of two, over at most the target's layers in
-// superblocks of its attention period.
+// The router's query's low rank, a whole group of the float kernels' 8.
 inline constexpr uint32_t kLoopResQueryRank = 128;
+// The most sources a site reads: the prelude, the pass before's superblocks
+// and this pass's own, of the loops the engine serves (two passes).
 inline constexpr uint32_t kLoopResMaximumSources = 1 + 2 * (64 / 4);
 
-// One site's sources in mixture order (the prelude, every earlier pass's
+// One site's sources in mixture order (the prelude, the pass before's
 // superblocks, this pass's earlier superblocks; the current residual last):
 // the bank slot each reads, the k_loop row and rel_bias column each adds.
 struct LoopResSources final {
   uint32_t count = 0;
   uint32_t slots[kLoopResMaximumSources] = {};
-  uint32_t keyRows[kLoopResMaximumSources] = {};
-  uint32_t biasColumns[kLoopResMaximumSources] = {};
+  uint32_t keys[kLoopResMaximumSources] = {};
+  uint32_t biases[kLoopResMaximumSources] = {};
   // The bank slot of the residual entering the site (h_curr): the source the
   // query reads. Equals slots[count - 1].
   [[nodiscard]] uint32_t current() const noexcept { return slots[count - 1]; }
+};
+
+// What the adapter's image holds, derived from its loop and its weights at
+// plan time: the site count, the heads its rel_bias names, the k_loop rows it
+// holds -- the prelude's and every pass's superblocks' -- and the rows of
+// each site's rel_bias, whose columns agree with its safetensors' k_loop.
+struct LoopResPlan final {
+  uint32_t sites = 0;
+  uint32_t heads = 0;
+  uint32_t keys = 0;
+  uint32_t keyRows = 0;
 };
 
 struct LoopResWeights final {
@@ -71,18 +80,16 @@ struct LoopResWeights final {
   // one of each for each of the loop's sites, in order.
   std::vector<ops::Projection> queryDown;
   std::vector<ops::Projection> queryUp;
-  // k_loop [rows][hidden] and rel_bias [sites][heads][rows], F32, as the
-  // safetensors stores them; w_pseudo [passes][sites][hidden], F32. The route
-  // kernel reads the source's row and column through the site's table.
+  // k_loop [keyRows][hidden] and rel_bias [sites][heads][keyRows], F32, as
+  // the safetensors stores them; w_pseudo's first pass's row per site, F32.
+  // The route kernel reads the source's row and column through the site's
+  // table.
   metal::MetalBuffer kLoop;
   metal::MetalBuffer relBias;
   metal::MetalBuffer pseudo;
-  // The sites' source tables, in mixture order.
+  // The sites' source tables, in mixture order, and the plan's constants.
   std::vector<LoopResSources> sites;
-  // The layout's loop; the target's steps read the tables through it.
-  uint32_t passes = 2;
-  uint32_t heads = 8;
-  uint32_t window = 2;
+  LoopResPlan plan;
 };
 
 // The adapter in `directory` for a looped `layout`, planned once; its image
@@ -92,6 +99,8 @@ public:
   Qwen3_8LoopFiles(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &directory,
                    const Qwen3_8Layout &layout);
   [[nodiscard]] WeightFile open();
+  // What the adapter's image holds (readQwen3_8Loop).
+  [[nodiscard]] const LoopResPlan &plan() const noexcept { return plan_; }
 
 private:
   struct Planned final {
@@ -102,10 +111,12 @@ private:
   metal::MetalBackend &backend_;
   WeightImages &images_;
   std::shared_ptr<Planned> planned_;
+  LoopResPlan plan_;
 };
 
 // The weights of the adapter's opened image, in the order planned.
-[[nodiscard]] LoopResWeights readQwen3_8Loop(WeightFile &file, const Qwen3_8Layout &layout);
+[[nodiscard]] LoopResWeights readQwen3_8Loop(WeightFile &file, const LoopResPlan &plan,
+                                              const Qwen3_8Layout &layout);
 // The bytes of the adapter's image (ModelSizing).
 [[nodiscard]] uint64_t qwen3_8LoopImageBytes(const std::filesystem::path &directory, const Qwen3_8Layout &layout);
 // The sites' source tables of a loop of `layout` (LoopResWeights::sites):
