@@ -671,7 +671,8 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
   const auto planned = [&](const ops::Linear &policy, const ops::Projection &up, uint32_t rows) {
     std::vector<ops::LinearConfig> configs;
     const ops::LinearPlan plan = policy.plan(up, rows);
-    if (ops::Linear::takesHyperMix(plan, up)) configs.push_back(plan.configuration());
+    if (ops::Linear::takesHyperMix(plan, up))
+      configs.push_back(policy.plan(up, rows, ops::LinearEpilogue::HyperMix).configuration());
     return configs;
   };
   const auto zeroed = [&](uint64_t bytes) {
@@ -700,7 +701,7 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
       cases.clear();
       for (uint32_t rows = 1; rows <= kMostRows; rows += rows < 16 ? 1 : rows < 64 ? 8 : 16) {
         for (const ops::LinearConfig &config : planned(linear, up, rows)) cases.emplace_back(rows, config);
-        if (rows <= GGUF_COLUMN_ROWS) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufColumn});
+        if (rows <= GGUF_COLUMN_TILE_ROWS) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufColumn});
         if (matrixRuns) cases.emplace_back(rows, ops::LinearConfig{.tile = ops::LinearTile::GgufMatrix});
       }
       for (const uint32_t rows : kPrefillRows) {
