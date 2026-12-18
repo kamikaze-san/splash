@@ -2035,10 +2035,10 @@ void testSyntheticLoopAdapter(MetalBackend &backend, const std::filesystem::path
 // -- here 3-bit affine in groups of 64 against the target's own 4-bit -- and
 // every application after the first pass runs the copy's layer of the same
 // weight layer, while the first pass and the layers outside the loop run the
-// target's own. The copy's bytes are what its images load, a copy that
-// misses a layer or misshapes a tensor is refused naming it, and a loop
-// WITHOUT the copy loads its adapter alone and binds every application to
-// the target's own layers.
+// target's own. The copy's bytes are what its images load and count in the
+// target's allocated bytes, a copy that misses a layer or misshapes a tensor
+// is refused naming it, and a loop WITHOUT the copy loads its adapter alone
+// and binds every application to the target's own layers.
 void testLoopedPassWeights(MetalBackend &backend, const std::filesystem::path &root) {
     Qwen3_8Layout base = syntheticTarget();
     base.layers = 8; // a prelude, four looped layers, no coda
@@ -2127,6 +2127,11 @@ void testLoopedPassWeights(MetalBackend &backend, const std::filesystem::path &r
                      segmentFormats(layer->downProjection) == std::vector<uint32_t>{af4};
     }
     require(plainBound, "a loop without pass weights did not bind every application to the base weights");
+    // The copy's images count in the weights the memory plan audits: the
+    // load that read them allocated their bytes above the one that did not.
+    require(weights.actualAllocatedBytes >= plain.actualAllocatedBytes + planned &&
+                weights.actualAllocatedBytes <= plain.actualAllocatedBytes + planned + (uint64_t{1} << 20),
+            "a loop's pass weights did not count in the target's allocated bytes");
     // A copy that misses a layer, or misshapes a tensor, is refused naming
     // it, exactly as the target's own checkpoint is.
     splash::test::writeSyntheticShard(passFolder / "model.safetensors", layerTensors(4, 7, 3));

@@ -104,6 +104,11 @@ Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout la
         result.layout = layout;
         return result;
       });
+  // The adapter's and the copy's images load after the target's own: their
+  // allocations are target weights too, so the plan, the budget, the elastic
+  // state/KV budget and the audit all hold the target's whole footprint
+  // (out/PER_PASS_WEIGHTS.md).
+  const uint64_t allocationBaseline = backend.memoryStats().allocatedBytes;
   if (adapter) {
     WeightFile file = adapter->open();
     weights.loop = readQwen3_8Loop(file, adapter->plan(), layout);
@@ -112,6 +117,8 @@ Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout la
   // the first binds these layer structs instead of the target's own of the
   // same weight layers (out/PER_PASS_WEIGHTS.md).
   if (passWeights) weights.passWeights = readQwen3_8PassWeights(*passWeights, layout, weights.files);
+  weights.actualAllocatedBytes +=
+      metal::allocationDelta(allocationBaseline, backend.memoryStats().allocatedBytes);
   if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
     if (const std::optional<GgufRotation> &rotation = gguf->get().rotation()) rotateInputs(backend, weights, *rotation);
   return weights;
