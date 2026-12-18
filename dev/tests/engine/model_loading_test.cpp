@@ -2117,11 +2117,16 @@ void testLoopedPassWeights(MetalBackend &backend, const std::filesystem::path &r
     // holds its applications, a plain target's its layers.
     const auto splitRunsApplications = [&](const Qwen3_8Weights &looped) {
         const splash::model::LoadedModel loaded{.target = looped};
+        // The split points into the weights the LoadedModel itself holds (its
+        // variant copies them), so the applications it ran are the ones bound
+        // inside that same object -- the runtime reads them the same way.
+        const splash::model::Qwen3_8Weights &bound =
+            std::get<splash::model::Qwen3_8Weights>(loaded.target);
         const std::vector<splash::ops::SwiGluProjections> split = splash::model::aneFfnLayers(loaded);
         if (split.size() != loop.applications()) return false;
         for (uint32_t application = 0; application < split.size(); ++application) {
             const splash::model::Qwen3_8LayerWeights *layer =
-                splash::model::loopApplicationWeights(looped, application);
+                splash::model::loopApplicationWeights(bound, application);
             if (split[application].gate != &layer->gateProjection || split[application].up != &layer->upProjection ||
                 split[application].down != &layer->downProjection)
                 return false;
