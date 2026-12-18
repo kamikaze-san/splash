@@ -1970,6 +1970,21 @@ void testLoopResAdapter(const std::filesystem::path &fixtures) {
     otherTotal += table.count;
   }
   require(otherTables && otherTotal == 35, "the other shape's source tables are its loop's");
+
+  // A loop of three passes and another span (LoopRes-Qwen3-1.7B's shape class,
+  // from_lead_G: R=3, different layer range): everything variant-independent
+  // follows it -- the applications (LayerLoop, any span and pass count), the
+  // bank's slots -- while the descriptor refuses a manifest of it (num_loops
+  // must be 2, the exit rule this release runs) and the sites' tables stay
+  // two-pass (loopResSources) until that rule is a value.
+  const model::Qwen3_8Layout third = model::Qwen3_8Layout{}.withLoop(8, 32, 3, 128, 8);
+  const model::LayerLoop thirdLoop = third.loop();
+  require(third.layers == 112 && third.weightLayers() == 64 && thirdLoop.applications() == 112 &&
+              thirdLoop.weightLayer(8) == 8 && thirdLoop.weightLayer(32) == 8 && thirdLoop.weightLayer(56) == 8 &&
+              thirdLoop.weightLayer(80) == 32 && thirdLoop.pass(56) == 2 && thirdLoop.pass(80) == 0 &&
+              thirdLoop.lastApplication(31) == 79,
+          "a three-pass loop's applications follow its span and passes");
+  require(model::loopResBankSlots(third) == 19, "a three-pass loop's bank holds a slot a superblock a pass");
 }
 
 // A root's LoRA adapter is a plain PEFT LoRA, whose rank and scale the
