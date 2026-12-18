@@ -2116,8 +2116,8 @@ void testLoopedPassWeights(MetalBackend &backend, const std::filesystem::path &r
     // own where it does not (aneFfnLayers): the split of a looped target
     // holds its applications, a plain target's its layers.
     const auto splitRunsApplications = [&](const Qwen3_8Weights &looped) {
-        const model::LoadedModel loaded{.target = looped};
-        const std::vector<ops::SwiGluProjections> split = model::aneFfnLayers(loaded);
+        const splash::model::LoadedModel loaded{.target = looped};
+        const std::vector<splash::ops::SwiGluProjections> split = splash::model::aneFfnLayers(loaded);
         if (split.size() != loop.applications()) return false;
         for (uint32_t application = 0; application < split.size(); ++application) {
             const splash::model::Qwen3_8LayerWeights *layer =
