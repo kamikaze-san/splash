@@ -53,6 +53,14 @@ std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer)
   return ops::SwiGluProjections{&layer.gateProjection, &layer.upProjection, &layer.downProjection};
 }
 
+GgufTargetPlan ggufTargetPlan(const Qwen3_8Layout &layout) {
+  return ggufTargetPlan<Qwen3_8Layout>(layout.weightLayout());
+}
+
+SafetensorsTargetPlan safetensorsTargetPlan(const Qwen3_8Layout &layout) {
+  return safetensorsTargetPlan<Qwen3_8Layout>(layout.weightLayout());
+}
+
 Qwen3_8Weights loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
                                   const QwenTargetFiles &files, Qwen3_8LoopFiles *adapter) {
   if (layout.looped() != (adapter != nullptr))

@@ -599,6 +599,97 @@ private:
   const QwenTargetWeights<Layout, Layer> &weights_;
 };
 
+// The dense Qwen3.8-27B target, whose layout a LoopRes adapter loops
+// (model/Qwen3_8Loop.hpp): each of its applications runs the weight layer
+// its loop names, with its own KV and state, the layers before and after the
+// loop as they are. Its router runs between the applications (addLoopRes,
+// kernels/shared/loopres.metal).
+class Qwen3_8LoopTarget final : public QwenTarget {
+public:
+  Qwen3_8LoopTarget(const Qwen3_8Weights &weights, const QwenTargetGeometry &geometry,
+                    metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
+      : QwenTarget(weights, geometry, backend, operators), weights_(weights) {
+    static_assert(Qwen3_8Layout{}.relativeAttention().empty(),
+                  "the layout states the attention its target's layers run");
+    const LayerLoop loop = weights_.layout.loop();
+    if (weights_.layers.size() != loop.weightLayers || weights_.loop.has_value() != weights_.layout.looped())
+      throw std::invalid_argument("Qwen3.8-27B weights do not match their layout's loop");
+    for (uint32_t application = 0; application < loop.applications(); ++application)
+      applications_.push_back(&weights_.layers[loop.weightLayer(application)]);
+    requireLayers(applications_.size(),
+                  static_cast<size_t>(std::ranges::count_if(applications_, [](const Qwen3_8LayerWeights *layer) {
+                    return std::holds_alternative<QwenAttentionWeights>(layer->mixer);
+                  })));
+    requireSharedAttention();
+    // Its layers' outputs, which their loop captures, and its stored token
+    // rows (addDraftEmbedding).
+    requireDraftRows(false, false);
+  }
+
+  std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph, std::span<const QwenTargetPrefillChunk> chunks,
+                                             const kv::PageStorage &kv, SpilledKvReads &spilled,
+                                             QwenPrefillLayers layers, ops::AneFfn *aneFfn) override {
+    std::vector<PrefillStep> steps = prefillSteps(graph, chunks, kv, spilled, layers, aneFfn);
+    for (PrefillStep &step : steps) planAttention(step);
+    return addPrefillLayers(std::span(steps), *this, layers);
+  }
+
+  void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
+                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override {
+    addNormalizedHead(graph, operators_.linear(), weights_.finalNorm, std::move(hidden), std::move(finalHidden),
+                      std::move(logits), rows, scratch);
+  }
+
+private:
+  // The shared prefill's layer loop runs the target's (QwenTarget::addPrefillLayers).
+  friend class QwenTarget;
+
+  void addPrefillBegin(PrefillStep &) const {}
+  [[nodiscard]] bool attends(uint32_t index) const {
+    return std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
+  }
+  // A layer whose output work runs on read rows alone (planOutputRows) ends
+  // them over its input's first rows, which its mixer has read, and
+  // addPrefillExperts places them.
+  void addPrefillLayer(PrefillStep &step, uint32_t index) const {
+    const Qwen3_8LayerWeights &layer = *applications_[index];
+    const QwenTargetPrefillBuffers &b = step.buffers;
+    const metal::MetalBuffer input = b.hidden[index & 1];
+    planOutputRows(step, index);
+    const metal::MetalBuffer residual = std::visit(
+        [&](const auto &mixer) {
+          const ops::PreparedInput normalized = ops::Normalization::addRms(
+              step.graph, input, layer.inputNorm, b.normalized, geometry_.hiddenSize, step.rows, b.linearScratch,
+              linear(step).plan(mixer.inputProjection, step.rows).input());
+          const BlockOutput block{mixerOutput(b, mixer), input};
+          addPrefillMixer(step, mixer, normalized, block);
+          return block.rows;
+        },
+        layer.mixer);
+    addPrefillDenseFfn(step, index, layer.postAttentionNorm,
+                       ops::SwiGluProjections{&layer.gateProjection, &layer.upProjection, &layer.downProjection},
+                       residual, step.readRows.empty() ? b.hidden[(index & 1) ^ 1] : input);
+  }
+  [[nodiscard]] const ops::BlockMoeWeights *moe(uint32_t) const { return nullptr; }
+  void addPrefillExperts(PrefillStep &step, uint32_t index) const {
+    const QwenTargetPrefillBuffers &b = step.buffers;
+    addReadRows(step, b.hidden[index & 1], b.hidden[(index & 1) ^ 1]);
+    // The draft reads its layers' output rows.
+    addDraftCapture(step, index, b.hidden[(index & 1) ^ 1]);
+  }
+  // A decode step's head reads every row's final norm.
+  [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const {
+    const metal::MetalBuffer hidden = step.buffers.hidden[geometry_.layers & 1];
+    if (const QwenTargetDecodeBuffers *d = step.decode)
+      addNormalizedHead(step.graph, linear(step), weights_.finalNorm, hidden, d->finalHidden, d->logits, step.rows,
+                        step.buffers.linearScratch);
+    return hidden;
+  }
+
+  const Qwen3_8Weights &weights_;
+  std::vector<const Qwen3_8LayerWeights *> applications_;
+};
+
 } // namespace
 
 template <class Layout, class Layer>
@@ -616,9 +707,9 @@ template std::unique_ptr<QwenTarget> makeQwenTarget(const FlintWeights &, const 
 std::unique_ptr<QwenTarget> makeQwenTarget(const Qwen3_8Weights &weights, const QwenTargetGeometry &geometry,
                                            metal::MetalBackend &backend, const ops::ExecutionPlans &operators,
                                            uint32_t) {
-  if (weights.layout.looped())
-    throw std::invalid_argument("the dense Qwen3.8-27B target does not run its layout's loop yet");
-  return std::make_unique<Qwen3_5Target<Qwen3_8Layout, Qwen3_8LayerWeights>>(weights, geometry, backend, operators);
+  if (!weights.layout.looped())
+    return std::make_unique<Qwen3_5Target<Qwen3_8Layout, Qwen3_8LayerWeights>>(weights, geometry, backend, operators);
+  return std::make_unique<Qwen3_8LoopTarget>(weights, geometry, backend, operators);
 }
 
 QwenTargetScratchBytes qwenTargetScratchBytes(const Qwen3_8Layout &, const QwenTargetGeometry &, uint32_t,

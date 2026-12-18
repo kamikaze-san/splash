@@ -20,7 +20,9 @@
 #include "model/KvCopyRead.hpp"
 #include "model/KvHistoryStream.hpp"
 #include "model/Runtime.hpp"
+#include "model/Qwen3_8Loop.hpp"
 #include "model/Qwen4Exp.hpp"
+#include "model/Qwen4Loop.hpp"
 #include "model/Qwen4Steps.hpp"
 #include "model/RuntimeInstrumentation.hpp"
 #include "model/QwenState.hpp"
@@ -7477,16 +7479,20 @@ int main(int argc, char **argv) {
     // (BackendInstrumentation::stageExpertTiles), then stop: production's
     // expert tiles stay every other check's.
     model::ModelLoadOptions loadOptions;
+    std::optional<std::filesystem::path> loopAdapter;
     if (argc < 3)
       fail("usage: model-runtime-oracle METALLIB MODEL_ROOT [--kv-format int8|bf16|nvfp4] [--state-format fp32|bf16] "
            "[--cached-states int8|exact] "
+           "[--loop-adapter FOLDER] "
            "[--ane-ffn-share SHARE] [--ane-ffn-fault EVALUATION] [--weights original|auto] [--ple-memory SIZE] "
            "[--expert-memory SIZE] [--max-context TOKENS] [--lanes N] [--spill-tokens N] [--spill-window PAGES] "
            "[--spill-buffers 1|2] [--images-only | --warmup-eos-only | --prefill-groups-only | --spill-only | "
            "--siblings-only]");
     for (int i = 3; i < argc; ++i) {
       const std::string_view option(argv[i]);
-      if (option == "--images-only") imagesOnly = true;
+      if (option == "--loop-adapter" && i + 1 < argc) {
+        loopAdapter = std::filesystem::absolute(std::filesystem::path(argv[++i]));
+      } else if (option == "--images-only") imagesOnly = true;
       else if (option == "--warmup-eos-only") warmupEosOnly = true;
       else if (option == "--prefill-groups-only") prefillGroupsOnly = true;
       else if (option == "--spill-only") spillOnly = true;
@@ -7555,7 +7561,16 @@ int main(int argc, char **argv) {
     const uint64_t hostReserveBytes =
         EngineMemoryPolicy::hostAvailableReserveBytes(device.physicalMemoryBytes);
     const std::filesystem::path modelRoot(argv[2]);
-    const auto descriptor = model::servedFor(model::inspectModelRoot(modelRoot), maxContext);
+    // The model's loop adapter, as a start takes it (NativeArguments): the
+    // folder's manifest names it, the Qwen4 loop's or a LoopRes one.
+    model::ModelDescriptor inspected = model::inspectModelRoot(modelRoot);
+    if (loopAdapter) {
+      if (std::filesystem::exists(*loopAdapter / model::kLoopAdapterManifest))
+        inspected = model::withLoopAdapter(std::move(inspected), *loopAdapter);
+      else
+        inspected = model::withLoopResAdapter(std::move(inspected), *loopAdapter);
+    }
+    const auto descriptor = model::servedFor(std::move(inspected), maxContext);
     if (const std::optional<std::string> refusal = model::kvFormatRefusal(descriptor, format)) fail(*refusal);
     targetTokens = &oracleTokens(descriptor);
     imagePatchPixels = descriptor.capabilities.imagePatchPixels;

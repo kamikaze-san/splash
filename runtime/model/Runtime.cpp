@@ -5390,9 +5390,18 @@ ModelTelemetry Runtime::telemetry() const noexcept {
   return result;
 }
 
+namespace {
+// Whether a target's dense FFNs may split onto the Neural Engine: a looped
+// dense target's stay on the GPU, whose applications read their layers again
+// (model/Qwen3_8Loop.hpp).
+bool aneFfnEligible(const Qwen3_8Weights &weights) { return !weights.layout.looped(); }
+template <class Weights> bool aneFfnEligible(const Weights &) { return true; }
+} // namespace
+
 std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
   return std::visit(
       [](const auto &weights) {
+        if (!aneFfnEligible(weights)) return std::vector<ops::SwiGluProjections>{};
         std::vector<ops::SwiGluProjections> layers;
         for (const auto &layer : weights.layers) {
           const std::optional<ops::SwiGluProjections> dense = denseFfn(layer);

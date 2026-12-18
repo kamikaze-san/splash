@@ -5,6 +5,8 @@
 #include "QwenHybridLayout.hpp"
 #include "QwenTarget.hpp"
 #include "QwenTargetFiles.hpp"
+#include "GgufTarget.hpp"
+#include "SafetensorsTarget.hpp"
 #include "metal/abi/RoPE.h"
 #include "ops/Linear.hpp"
 #include "ops/Normalization.hpp"
@@ -122,6 +124,11 @@ struct Qwen3_8Weights final : Qwen3_8WeightsBase {
 [[nodiscard]] Qwen3_8Weights
 loadQwen3_8Weights(metal::MetalBackend &backend, Qwen3_8Layout layout,
                    const QwenTargetFiles &files, Qwen3_8LoopFiles *adapter = nullptr);
+
+// Its GGUF and checkpoint plans: its weight layers' (weightLayout()), whatever
+// loop an adapter runs over them.
+[[nodiscard]] GgufTargetPlan ggufTargetPlan(const Qwen3_8Layout &layout);
+[[nodiscard]] SafetensorsTargetPlan safetensorsTargetPlan(const Qwen3_8Layout &layout);
 
 // The dense family's target (makeQwenTarget), whose layout a LoopRes adapter
 // loops, and the step scratch a target of the layout keeps itself: a looped
