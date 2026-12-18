@@ -2036,7 +2036,9 @@ void testSyntheticLoopAdapter(MetalBackend &backend, const std::filesystem::path
 // every application after the first pass runs the copy's layer of the same
 // weight layer, while the first pass and the layers outside the loop run the
 // target's own. The copy's bytes are what its images load, a copy that
-// misses a layer or misshapes a tensor is refused naming it.
+// misses a layer or misshapes a tensor is refused naming it, and a loop
+// WITHOUT the copy loads its adapter alone and binds every application to
+// the target's own layers.
 void testLoopedPassWeights(MetalBackend &backend, const std::filesystem::path &root) {
     Qwen3_8Layout base = syntheticTarget();
     base.layers = 8; // a prelude, four looped layers, no coda
@@ -2076,17 +2078,18 @@ void testLoopedPassWeights(MetalBackend &backend, const std::filesystem::path &r
         splash::test::writeSyntheticShard(adapterFolder / "adapter.safetensors", adapter);
         splash::test::writeSyntheticShard(passFolder / "model.safetensors", layerTensors(4, 8, 3));
     };
-    const auto load = [&] {
+    const auto load = [&](bool withPassWeights) {
         splash::model::WeightImages images(backend, "sources");
         splash::model::SafetensorsTargetLoader loader(backend, images, target,
                                                       splash::model::safetensorsTargetPlan(looped));
         splash::model::Qwen3_8LoopFiles adapterFiles(backend, images, adapterFolder, looped);
         splash::model::Qwen3_8PassWeightsFiles passFiles(backend, images, passFolder, looped);
-        return splash::model::loadQwen3_8Weights(backend, looped, std::ref(loader), &adapterFiles, &passFiles);
+        return splash::model::loadQwen3_8Weights(backend, looped, std::ref(loader), &adapterFiles,
+                                                 withPassWeights ? &passFiles : nullptr);
     };
     write();
     const uint64_t planned = splash::model::qwen3_8PassWeightsImageBytes(passFolder, looped);
-    const Qwen3_8Weights weights = load();
+    const Qwen3_8Weights weights = load(true);
     require(weights.layers.size() == base.layers && weights.passWeights &&
                 weights.passWeights->layers.size() == loop.loopLayers() &&
                 weights.files.size() == base.layers + 2 + loop.loopLayers(),
@@ -2108,17 +2111,33 @@ void testLoopedPassWeights(MetalBackend &backend, const std::filesystem::path &r
             bound = bound && layer == &weights.layers[weight];
     }
     require(bound, "a looped target did not bind its later passes to the copy's layers");
+    // A loop without pass weights (a plain adapter) loads its adapter alone
+    // and binds every application -- the later passes' among them -- to the
+    // target's own layer structs, the second pass over the same structs as
+    // the first, in the target's own quantisation.
+    const Qwen3_8Weights plain = load(false);
+    require(plain.layers.size() == base.layers && !plain.passWeights &&
+                plain.files.size() == weights.files.size() - loop.loopLayers(),
+            "a looped target without pass weights did not load its adapter alone");
+    bool plainBound = true;
+    for (uint32_t application = 0; application < loop.applications(); ++application) {
+        const splash::model::Qwen3_8LayerWeights *layer =
+            splash::model::loopApplicationWeights(plain, application);
+        plainBound = plainBound && layer == &plain.layers[loop.weightLayer(application)] &&
+                     segmentFormats(layer->downProjection) == std::vector<uint32_t>{af4};
+    }
+    require(plainBound, "a loop without pass weights did not bind every application to the base weights");
     // A copy that misses a layer, or misshapes a tensor, is refused naming
     // it, exactly as the target's own checkpoint is.
     splash::test::writeSyntheticShard(passFolder / "model.safetensors", layerTensors(4, 7, 3));
-    rejects([&] { (void)load(); }, "does not match: language_model.model.layers.7.",
+    rejects([&] { (void)load(true); }, "does not match: language_model.model.layers.7.",
             "a pass weights copy without a loop layer loaded");
     std::vector<SyntheticTensor> narrow = layerTensors(4, 8, 3);
     for (SyntheticTensor &tensor : narrow)
         if (tensor.name == "language_model.model.layers.4.mlp.down_proj.scales")
             tensor.shape[1] -= 1; // three groups of 64 in 248... 256 inputs: not whole
     splash::test::writeSyntheticShard(passFolder / "model.safetensors", narrow);
-    rejects([&] { (void)load(); }, "does not match: language_model.model.layers.4.mlp.down_proj",
+    rejects([&] { (void)load(true); }, "does not match: language_model.model.layers.4.mlp.down_proj",
             "a pass weights copy of another shape loaded");
 }
 

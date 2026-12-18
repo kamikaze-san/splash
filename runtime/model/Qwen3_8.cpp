@@ -58,8 +58,12 @@ std::optional<ops::SwiGluProjections> denseFfn(const Qwen3_8LayerWeights &layer)
 const Qwen3_8LayerWeights *loopApplicationWeights(const Qwen3_8Weights &weights, uint32_t application) {
   const LayerLoop loop = weights.layout.loop();
   const uint32_t layer = loop.weightLayer(application);
-  if (loop.pass(application)) {
-    if (!weights.passWeights || layer - loop.first >= weights.passWeights->layers.size())
+  // A loop without pass weights runs every pass over the target's own
+  // layer structs, exactly as it did before the copy existed
+  // (out/PER_PASS_WEIGHTS.md); one that has them binds every pass after
+  // the first to its copy of the same weight layer.
+  if (loop.pass(application) && weights.passWeights) {
+    if (layer - loop.first >= weights.passWeights->layers.size())
       throw std::invalid_argument("a looped Qwen3.8-27B's pass " + std::to_string(loop.pass(application)) +
                                   " has no weights of layer " + std::to_string(layer));
     return &weights.passWeights->layers[layer - loop.first];
