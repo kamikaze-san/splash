@@ -62,6 +62,27 @@ std::string fileDigest(const std::filesystem::path &path, std::string_view label
   return weightDigest(std::span<const uint8_t>(static_cast<const uint8_t *>(data.bytes), data.length));
 }
 
+// The digest of every regular file in `directory`, by name (a loop's later
+// passes' weights folder, out/PER_PASS_WEIGHTS.md): what its checkpoint
+// holds, whatever its shards' names, joined into the source identity.
+std::string directoryDigest(const std::filesystem::path &directory, std::string_view label) {
+  std::vector<std::filesystem::path> files;
+  std::error_code error;
+  for (std::filesystem::directory_iterator it(directory, error); !error && it != std::filesystem::directory_iterator();
+       it.increment(error))
+    if (it->is_regular_file())
+      files.push_back(it->path());
+  if (error || files.empty())
+    throw std::invalid_argument("could not read " + std::string(label) + ": " + directory.string());
+  std::sort(files.begin(), files.end());
+  std::string digest;
+  for (const std::filesystem::path &file : files) {
+    if (!digest.empty()) digest += "\n";
+    digest += file.filename().string() + " " + fileDigest(file, label);
+  }
+  return weightDigest(digest);
+}
+
 // The JSON object of the file at path; with sha256, the SHA-256 of its bytes
 // too.
 NSDictionary *readObject(const std::filesystem::path &path,
@@ -1434,6 +1455,7 @@ bool ModelDescriptor::valid() const noexcept {
   const auto *dense = std::get_if<Qwen3_8Layout>(&target);
   if (loopAdapter.has_value() != (qwen4 && qwen4->looped())) return false;
   if (loopResAdapter.has_value() != (dense && dense->looped())) return false;
+  if (loopResPassWeights.has_value() && !loopResAdapter.has_value()) return false;
   if (name.empty() || targetSource == TargetSource{} || visionSource == VisionSource{} ||
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
@@ -1492,17 +1514,20 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
 // pass's rows of each layer it reads), and a source identity of its loop
 // adapter's files too, so neither the base model nor another adapter reuses
 // its cached prefixes. withLoopAdapter and withLoopResAdapter end with it;
-// each names its own adapter's folder after it.
+// each names its own adapter's folder after it. A loop's later passes'
+// weights, where its adapter names them, join their digest beside them.
 template <class Layout>
 [[nodiscard]] ModelDescriptor withLoopedTarget(ModelDescriptor model, const Layout &looped,
                                                 const std::string &manifestDigest,
-                                                const std::string &weightsDigest) {
+                                                const std::string &weightsDigest,
+                                                const std::string &passWeightsDigest = {}) {
   for (uint32_t index = 0; index < model.draft.targetLayerCount; ++index)
     model.draft.targetLayers[index] = looped.loop().lastApplication(model.draft.targetLayers[index]);
   model.target = looped;
   model.targetKvLayout = looped.kvLayout();
   model.stateLayout.target = looped.gdnStateLayout();
-  model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest);
+  model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest +
+                                      (passWeightsDigest.empty() ? std::string() : "\n" + passWeightsDigest));
   return model;
 }
 
@@ -1559,6 +1584,23 @@ ModelDescriptor withLoopResAdapter(ModelDescriptor model, const std::filesystem:
     std::string manifestDigest;
     NSDictionary *manifest = readObject(adapter / kLoopResManifest, "loopres adapter manifest", &manifestDigest);
     const std::string weightsDigest = fileDigest(adapter / kLoopResWeights, "loopres adapter weights");
+    // The loop's later passes' weights (out/PER_PASS_WEIGHTS.md): an
+    // optional subfolder of the adapter's holding the loop's weight layers
+    // in another quantisation, which every pass after the first binds. Its
+    // files' digest joins the adapter's in the model's source identity, so
+    // no cache made without the copy, or with another, is reused. The name
+    // is a folder of the adapter's own: one that leaves it is refused.
+    std::string passWeightsDigest;
+    std::optional<std::filesystem::path> passWeights;
+    if (stated(manifest, @"loopres_pass_weights")) {
+      const std::string folder =
+          requireString(manifest, @"loopres_pass_weights", "loopres adapter loopres_pass_weights");
+      if (folder.find('/') != std::string::npos || folder.find("..") != std::string::npos)
+        throw std::invalid_argument("the loopres adapter's loopres_pass_weights must name a folder of its own, "
+                                    "not " + folder);
+      passWeights = adapter / folder;
+      passWeightsDigest = directoryDigest(*passWeights, "loopres adapter pass weights");
+    }
     // The loop the router serves, as the manifest names it and the target's
     // layout takes it: the loop's span and passes (the values the router's
     // bank and source tables follow), in superblocks of the family's
@@ -1620,8 +1662,9 @@ ModelDescriptor withLoopResAdapter(ModelDescriptor model, const std::filesystem:
         kvPolicy && requireString(manifest, @"kv_policy", "loopres adapter kv_policy") != "a_full")
       throw std::invalid_argument("the loopres adapter's kv_policy must be a_full");
     const Qwen3_8Layout looped = target->withLoop(first, end, passes, rank, heads);
-    model = withLoopedTarget(std::move(model), looped, manifestDigest, weightsDigest);
+    model = withLoopedTarget(std::move(model), looped, manifestDigest, weightsDigest, passWeightsDigest);
     model.loopResAdapter = adapter;
+    model.loopResPassWeights = passWeights;
     if (!model.valid()) throw std::invalid_argument("the looped model is invalid");
     return model;
   }

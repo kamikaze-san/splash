@@ -103,6 +103,11 @@ struct ModelDescriptor final {
   // The folder of a LoopRes adapter (withLoopResAdapter), whose loop its
   // target's layout runs.
   std::optional<std::filesystem::path> loopResAdapter;
+  // The folder of the loop's later passes' weights (withLoopResAdapter's
+  // manifest names it inside its adapter folder): a checkpoint of the loop's
+  // weight layers in another quantisation, which every pass after the first
+  // binds (out/PER_PASS_WEIGHTS.md).
+  std::optional<std::filesystem::path> loopResPassWeights;
   // The target's LoRA adapter, if its root holds one.
   std::optional<LoraAdapterLayout> lora;
 

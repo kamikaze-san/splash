@@ -1985,6 +1985,37 @@ void testLoopResAdapter(const std::filesystem::path &fixtures) {
               thirdLoop.lastApplication(31) == 79,
           "a three-pass loop's applications follow its span and passes");
   require(model::loopResBankSlots(third) == 19, "a three-pass loop's bank holds a slot a superblock a pass");
+
+  // The loop's later passes' weights (out/PER_PASS_WEIGHTS.md): an optional
+  // manifest key naming a subfolder of the adapter's, whose files' digest
+  // joins the model's source identity beside the adapter's own; a folder
+  // that is missing, or a name that leaves the adapter's, is refused, and a
+  // descriptor that names the copy without its adapter is invalid.
+  const auto withPassWeights = [&](std::string_view name) {
+    std::string manifest(kLoopResManifest);
+    manifest.pop_back();
+    manifest += R"(, "loopres_pass_weights": ")" + std::string(name) + R"("})";
+    test::writeFile(adapter.path() / "adapter_config.json", manifest);
+    test::writeFile(adapter.path() / "adapter.safetensors", "weights");
+    return model::withLoopResAdapter(base, adapter.path());
+  };
+  std::filesystem::create_directories(adapter.path() / "pass-weights");
+  test::writeFile(adapter.path() / "pass-weights" / "model.safetensors", "core");
+  const model::ModelDescriptor mixed = withPassWeights("pass-weights");
+  require(mixed.valid() && mixed.loopResAdapter == adapter.path() &&
+              mixed.loopResPassWeights == adapter.path() / "pass-weights" &&
+              mixed.sourceIdentity != looped.sourceIdentity,
+          "a LoopRes manifest with pass weights named the copy's folder");
+  rejects([&] { static_cast<void>(withPassWeights("missing")); }, "could not read",
+          "a LoopRes manifest naming a missing pass weights folder was accepted");
+  rejects([&] { static_cast<void>(withPassWeights("a/b")); }, "folder of its own",
+          "a LoopRes manifest naming a folder outside the adapter's was accepted");
+  rejects([&] { static_cast<void>(withPassWeights("..")); }, "folder of its own",
+          "a LoopRes manifest naming the adapter's parent was accepted");
+  model::ModelDescriptor withoutAdapter = mixed;
+  withoutAdapter.loopResAdapter.reset();
+  require(!withoutAdapter.valid(), "a descriptor naming pass weights without its adapter was valid");
+  static_cast<void>(withManifest("", ""));
 }
 
 // A root's LoRA adapter is a plain PEFT LoRA, whose rank and scale the
