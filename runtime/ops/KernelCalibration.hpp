@@ -112,6 +112,15 @@ struct MatrixLaw final {
 
 struct ProjectionCalibration final {
   ColumnLaw columnSplits;
+  // The most rows a decode plan may run on the column tile, at most the rows
+  // its kernels hold (GGUF_COLUMN_TILE_ROWS): Apple9's register tile computes
+  // every row of its eight-row table tile at a fixed cost a weight byte, so
+  // its plans of three rows run the column tile, which reads the live rows
+  // alone; at four rows or more the register tile's simdgroup matrix chain
+  // (measured 2.8 TMAC/s over the weights of the 27B's core projections, the
+  // column tile's scalar chain 1.4-1.8) is faster, and every other family
+  // keeps the matrix tile there.
+  uint32_t columnMaximumRows;
   SplitLaw registerSplits;
   SplitLaw stagedSplits;
   RegisterBoundary decodeRegister;
@@ -350,6 +359,24 @@ inline constexpr SplitTier kApple10RegisterTiers[] = {{2, 256}, {32, 1024}, {3, 
 // o in two.
 inline constexpr ColumnLaw kColumnLaw{.bits16PerCore = 72, .partitionInputs = 512, .maximumSplits = 8};
 
+// Apple9's column tile splits K from far wider grids than Apple10's: its
+// register tile bounds a plan of three rows or more above DRAM, so the column
+// tile serves a decode step's narrow steps, and one threadgroup of its 128
+// threads streams DRAM's rate only beside the others of its wave. Measured on
+// a 20-core M4 Pro over the 27B's core projections (DRAM-cold ring, ABBA,
+// medians of 20) at one to three rows, the split the law picks against
+// unsplit: the mlp down [5120 x 17408] in af4g64 -29% (S4) and af3g64 -29%
+// (S8), the attention output [5120 x 12288] in af4g64 -24% (S8) and af5g64
+// -4% (S4), the fused input [10240 x 5120] in af4g64 -16% (S2, 14% past its
+// best split) and af5g64 -11% (S2), in_proj_z [6144 x 5120] in af4g64 -14%
+// (S4), out_proj [5120 x 6144] in af4g64 -17% (S4) and af5g64 -12% (S4), the
+// full attention q [12288 x 5120] in af4g64 -6% (S2), the gate/up pair
+// [17408 x 5120] in af4g64 -0.4% (S2, 80 threadgroups a core already), and in
+// af5g64 at three rows the down -11% (S8) and out_proj -12% (S4). The
+// threshold is the 20-core fit (2500 sixteenths of a bit per weight a core);
+// other Apple9 GPUs take it unmeasured, as they took the 72 before.
+inline constexpr ColumnLaw kApple9ColumnLaw{.bits16PerCore = 2500, .partitionInputs = 512, .maximumSplits = 8};
+
 // The matrix tile's grid keeps the DRAM busy from about 600 ns of its rate in
 // flight: on a 12-core M6 (160 GB/s, 96 KB) every projection of Inkling-2-
 // Mini of 32 threadgroups or more ran fastest or within 2% of it unsplit at 3
@@ -397,6 +424,18 @@ inline constexpr RegisterBoundary kApple9DecodeRegister{{{
     {kAlways, kAlways, kAlways, kAlways},  // UnderFourBits
     {kAlways, kAlways, kAlways, kAlways},  // FourBitsOrMore
 }}};
+
+// Apple9 runs a decode plan of three rows on the column tile: over the 27B's
+// core projections on a 20-core M4 Pro (DRAM-cold ring, ABBA, medians of 20)
+// it took 3-12% less time than the register tile at three rows — the gate/up
+// pair [17408 x 5120] af4g64 0.4805 against 0.5135 ms (-6.4%), in_proj_z
+// [6144 x 5120] af4g64 -3.2%, the mlp down [5120 x 17408] af4g64 -1.6%,
+// out_proj [5120 x 6144] af5g64 -12%, the down [5120 x 17408] af5g64 -9.9%,
+// af3g64's pair -14% — and lost at four rows and past (the pair +9% at four,
+// +43% at eight; the column tile's scalar FMA chain saturates at 1.4-1.8
+// TMAC/s where the register tile's simdgroup matrix chain sustains 2.8). So
+// its bound is three rows, the column law's splits with it.
+inline constexpr uint32_t kApple9ColumnMaximumRows = 3;
 
 // Apple10 decodes on the register tile where the grid, a threadgroup per 64
 // columns (a one-pass gate/up pair's too) and lane, holds fewer than 1.5
@@ -482,7 +521,8 @@ inline constexpr uint32_t kApple9PrefillDecodeTileRows = GGUF_STAGED_ROWS;
 inline constexpr uint32_t kApple10PrefillDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 
 inline constexpr ProjectionCalibration kApple9Projection{
-    .columnSplits = kColumnLaw,
+    .columnSplits = kApple9ColumnLaw,
+    .columnMaximumRows = kApple9ColumnMaximumRows,
     .registerSplits = TierLaw{kRegisterTiers},
     .stagedSplits = TierLaw{kApple9StagedTiers},
     .decodeRegister = kApple9DecodeRegister,
@@ -518,6 +558,7 @@ inline constexpr ProjectionCalibration kApple9LargeProjection = [] {
 }();
 inline constexpr ProjectionCalibration kApple10Projection{
     .columnSplits = kColumnLaw,
+    .columnMaximumRows = GGUF_COLUMN_ROWS,
     .registerSplits = TierLaw{kApple10RegisterTiers},
     .stagedSplits = kApple10StagedLaw,
     .decodeRegister = kApple10DecodeRegister,

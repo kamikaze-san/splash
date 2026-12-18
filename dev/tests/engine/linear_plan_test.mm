@@ -905,10 +905,12 @@ void ggufPlans() {
           "only the staged block tile spreads its walks", "the prefill tile spread its walks");
 }
 
-// A plan of one or two rows runs the column tile on every device and format at its own rows, a gate/up pair of one
-// format in one pass and one of two formats on the tiles of more rows; a plan of more rows as before. It takes scratch
-// only split, its partials of its rows (a pair's of both tensors), and a projection of 4096 columns of four bits per
-// weight or more splits on no device here. The column tile takes no more rows, no partition of fewer groups than its
+// A plan of the device's column rows at most (Apple9's three, every other family's two) runs the column tile on
+// every device and format at its own rows, a gate/up pair of one format in one pass and one of two formats on the
+// tiles of more rows; a plan of more rows as before. It takes scratch
+// only split, its partials of its rows (a pair's of both tensors), and a projection of 4096 columns of four bits
+// per weight or more splits on no device here but Apple9, whose law was measured to. The column tile takes no more
+// rows than its kernels hold, no partition of fewer groups than its
 // simdgroups and no up-with-gate.
 void columnPlans() {
   for (const auto [family, cores] : {std::pair{9U, 10U}, {10U, 32U}, {11U, 12U}})
@@ -916,6 +918,8 @@ void columnPlans() {
       for (const uint32_t k : {2048U, 4096U}) {
         if (k % quant_column_unit(kQuantFormats[format].block_elements)) continue;
         const Linear linear = gpu(family, cores);
+        const uint32_t columnRows =
+            std::min(linear.calibration().projection.columnMaximumRows, uint32_t{GGUF_COLUMN_TILE_ROWS});
         const Projection up = blockProjection(4096, k, 1, format), gate = blockProjection(4096, k, 1, format);
         const uint32_t other = format == GGUF_FMT_Q4K ? GGUF_FMT_Q80 : GGUF_FMT_Q4K;
         const Projection mixed = blockProjection(4096, k, 1, other);
@@ -925,13 +929,14 @@ void columnPlans() {
             const LinearWorkload w{{4096, k}, rows, e};
             const LinearPlan plan = linear.plan(w, up, gateUp ? &gate : nullptr);
             const LinearConfig c = plan.configuration();
-            if (rows > GGUF_COLUMN_ROWS) {
-              require(c.tile != LinearTile::GgufColumn, "a plan of more than two rows ran the column tile");
+            if (rows > columnRows) {
+              require(c.tile != LinearTile::GgufColumn, "a plan of more than the column tile's rows ran the column tile");
               continue;
             }
             require(c.tile == LinearTile::GgufColumn && c.oneGateUpPass == gateUp,
-                    "a plan of one or two rows runs the column tile");
-            require(c.splits == 1 || !quant_four_bits(format), "a projection of four bits or more split");
+                    "a plan of the column tile's rows or fewer runs the column tile");
+            require(c.splits == 1 || !quant_four_bits(format) || family == 9,
+                    "a projection of four bits or more split on a family whose law keeps it unsplit");
             const LinearScratchSize split{0, 0, uint64_t{c.splits} * rows * (gateUp ? 2 : 1) * 4096 * sizeof(float),
                                           4096 / GGUF_COLUMN_COLUMNS * sizeof(uint32_t)};
             require(plan.storageRows() == rows &&
@@ -944,21 +949,21 @@ void columnPlans() {
           }
       }
   for (const auto &[w, config, rule] :
-       {std::tuple{LinearWorkload{{4096, 2048}, GGUF_COLUMN_ROWS + 1, LinearEpilogue::None},
+       {std::tuple{LinearWorkload{{4096, 2048}, GGUF_COLUMN_TILE_ROWS + 1, LinearEpilogue::None},
                    LinearConfig{.tile = LinearTile::GgufColumn}, "more rows"},
         {LinearWorkload{{4096, 2048}, 1, LinearEpilogue::None},
          LinearConfig{.tile = LinearTile::GgufColumn, .splits = 16}, "a partition of fewer groups than simdgroups"},
         {LinearWorkload{{4096, 2048}, 1, LinearEpilogue::UpWithGate},
          LinearConfig{.tile = LinearTile::GgufColumn}, "an up-with-gate"}})
     rejects([&] { (void)Linear::plan(w, config, FloatOutput::BFloat16); },
-            "the column block tile takes up to GGUF_COLUMN_ROWS rows, a group per simdgroup, no up-with-gate",
+            "the column block tile takes up to GGUF_COLUMN_TILE_ROWS rows, a group per simdgroup, no up-with-gate",
             std::string("the column tile ran ") + rule);
   std::cout << "column plans: ok\n";
 }
 
-// A plan of 3 to 64 rows runs the decode tiles, whoever runs it: the configuration and storage of the plan of its table
+// A plan past the column tile's rows runs the decode tiles, whoever runs it: the configuration and storage of the plan of its table
 // tiles' rows (8 a tile), whose rows past its own are padding, on every device row and epilogue, a gate/up pair's
-// among them. One or two rows run the column tile (columnPlans).
+// among them. The column tile's rows or fewer run the column tile (columnPlans).
 void decodeTileRows() {
   const Projection down = blockProjection(5120, 17408, 1), iq = blockProjection(17408, 5120, 1, GGUF_FMT_IQ2XXS),
                    af4 = blockProjection(17408, 5120, 1, GGUF_FMT_AF4G64),
@@ -968,7 +973,9 @@ void decodeTileRows() {
     for (const auto &[p, epilogue, gate] :
          {std::tuple{&down, LinearEpilogue::Residual, static_cast<const Projection *>(nullptr)},
           {&iq, LinearEpilogue::None, nullptr}, {&af4, LinearEpilogue::GateUp, &af4Gate}})
-      for (uint32_t rows = GGUF_COLUMN_ROWS + 1; rows <= kMaximumDecodeTileRows; ++rows) {
+      for (uint32_t rows = std::min(linear.calibration().projection.columnMaximumRows,
+                                    uint32_t{GGUF_COLUMN_TILE_ROWS}) + 1;
+           rows <= kMaximumDecodeTileRows; ++rows) {
         const LinearPlan plan = linear.plan(*p, rows, epilogue, gate),
                          tiles = linear.plan(*p, tableTiles(rows) * 8, epilogue, gate);
         if (plan.configuration() != tiles.configuration() || plan.storageRows() != tiles.storageRows() ||

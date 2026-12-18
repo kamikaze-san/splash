@@ -167,6 +167,15 @@ std::pair<const QuantizedSegment &, const QuantizedSegment &> onePassTensors(con
   return {gates.front(), ups.front()};
 }
 
+// The column tile's kernel set of a plan of `rows` live rows (GGUF_COLUMN_TILE_ROWS at most): the set that holds
+// them (kernels/decode/linear_gguf_column.metal names its sets _r4 and _r8; the unsuffixed kernels hold
+// GGUF_COLUMN_ROWS rows, which the MoE expert tiles share).
+std::string columnRowsSuffix(uint32_t rows) {
+  if (rows <= GGUF_COLUMN_ROWS) return "";
+  if (rows <= 4) return "_r4";
+  return "_r8";
+}
+
 } // namespace
 
 void LinearPlan::requireConfiguration() const {
@@ -206,13 +215,15 @@ void LinearPlan::requireConfiguration() const {
   if (c.tile == LinearTile::GgufColumn) {
     // The column tile reads its rows alone, a gate/up pair's both tensors in
     // one pass, and splits K among its simdgroups and, split, its partitions,
-    // each simdgroup of a partition at least one group.
-    if (workload_.rows > GGUF_COLUMN_ROWS || !c.validSplits() ||
+    // each simdgroup of a partition at least one group. Its kernel sets hold
+    // one row count each (linear_gguf_column.metal), a plan's live rows on the
+    // set that holds them.
+    if (workload_.rows > GGUF_COLUMN_TILE_ROWS || !c.validSplits() ||
         (c.splits > 1 && k / 32 < c.splits * GGUF_COLUMN_SPLITS) ||
         workload_.epilogue == LinearEpilogue::UpWithGate ||
         c.oneGateUpPass != (workload_.epilogue == LinearEpilogue::GateUp))
       throw std::invalid_argument(
-          "the column block tile takes up to GGUF_COLUMN_ROWS rows, a group per simdgroup, no up-with-gate");
+          "the column block tile takes up to GGUF_COLUMN_TILE_ROWS rows, a group per simdgroup, no up-with-gate");
     return;
   }
   if (c.tile == LinearTile::GgufMatrix) {
@@ -668,6 +679,7 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
                            const LinearPlan &plan, const Projection *gate) const {
   const LinearWorkload w = plan.workload();
   const uint32_t splits = plan.configuration().splits;
+  const std::string rows = columnRowsSuffix(w.rows);
   const auto [partials, counters] = splitScratch(b, splits);
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   const auto add = [&](std::string name, std::vector<metal::MetalBuffer> bindings, const QuantizedSegment &s) {
@@ -679,8 +691,8 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   };
   if (gate) {
     const auto [g, u] = onePassTensors(p, *gate);
-    add("gguf_column_gate_up", {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta},
-        u);
+    add("gguf_column_gate_up" + rows,
+        {b.input, g.plane0, g.plane1Slot(), g.meta, b.output, u.plane0, u.plane1Slot(), u.meta}, u);
     return;
   }
   if (segments.size() > 1 && w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::BFloat16) {
@@ -689,8 +701,8 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
         GgufColumnFusedParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}, splits},
         plan, heaviestFirst(segments), bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add("gguf_column_fused", std::move(bindings), params, {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1},
-              {GGUF_COLUMN_THREADS, 1, 1});
+    graph.add("gguf_column_fused" + rows, std::move(bindings), params,
+              {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, heaviestFirst(segments));
     return;
   }
@@ -698,7 +710,8 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
     if (segments.size() != 1) throw std::invalid_argument("hyper-connection mix takes a single quantized segment");
     const QuantizedSegment &s = segments.front();
     const uint32_t hidden = w.matrix.outputSize / HYPER_CONNECTION_MAXIMUM_STREAMS;
-    graph.add("gguf_column_u", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual, partials, counters},
+    graph.add("gguf_column_u" + rows,
+              {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual, partials, counters},
               GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits},
               {hidden / GGUF_COLUMN_COLUMNS, 1, 1}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, std::array{&s});
@@ -706,10 +719,12 @@ void Linear::addGgufColumn(metal::CommandGraph &graph, const LinearBuffers &b, c
   }
   for (const QuantizedSegment &s : segments) {
     if (w.epilogue == LinearEpilogue::Residual) {
-      add("gguf_column_r", {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual}, s);
+      add("gguf_column_r" + rows, {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual}, s);
       continue;
     }
-    add(w.epilogue == LinearEpilogue::HyperLow ? "gguf_column_l" : kernelInstance("gguf_column_a", plan.destination()),
+    add((w.epilogue == LinearEpilogue::HyperLow ? std::string("gguf_column_l")
+                                                : kernelInstance("gguf_column_a", plan.destination())) +
+            rows,
         {b.input, s.plane0, s.plane1Slot(), s.meta, b.output}, s);
   }
 }

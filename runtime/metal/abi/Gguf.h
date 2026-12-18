@@ -52,13 +52,21 @@
 // an expert's only tile of that many rows and ops::Linear for a decode step of
 // that many live rows (kernels/decode/linear_gguf_column.metal):
 // GGUF_COLUMN_SPLITS simdgroups of GGUF_COLUMN_COLUMNS columns, one a lane,
-// each summing its part of K.
+// each summing its part of K. The decode projections run kernels of more rows
+// than that (a template per row count up to GGUF_COLUMN_TILE_ROWS, a plan's
+// live rows on the one that holds them), where the device's row sends plans of
+// more than GGUF_COLUMN_ROWS rows there (ProjectionCalibration::
+// columnMaximumRows): Apple9's register tile computes every row of its eight
+// rows' table tile at a fixed cost per weight byte, where the column tile
+// reads the live rows alone. Sixteen rows would need a two-round fold of the
+// parts (a one-pass gate/up's threadgroup memory passes Apple9's 32 KB).
 #define GGUF_COLUMN_ROWS 2u
+#define GGUF_COLUMN_TILE_ROWS 8u
 #define GGUF_COLUMN_COLUMNS 32u
 #define GGUF_COLUMN_SPLITS 8u
 #define GGUF_COLUMN_THREADS (GGUF_COLUMN_SPLITS * 32u)
 struct GgufColumnParams {
-  uint32_t rows;        // live rows, 1 to GGUF_COLUMN_ROWS
+  uint32_t rows;        // live rows, 1 to GGUF_COLUMN_TILE_ROWS
   uint32_t input_size;  // K
   uint32_t out_stride;  // columns of a destination row
   uint32_t out_offset;  // first destination column of the tensor
@@ -69,7 +77,7 @@ static_assert(sizeof(GgufColumnParams) == 24, "GGUF column parameters are 24 byt
 // A fused projection's segments on the column tile (gguf_column_fused), as
 // GgufDecodeFusedParams's on the staged tile.
 struct GgufColumnFusedParams {
-  uint32_t rows;        // live rows, 1 to GGUF_COLUMN_ROWS
+  uint32_t rows;        // live rows, 1 to GGUF_COLUMN_TILE_ROWS
   uint32_t input_size;  // K
   uint32_t out_stride;  // columns of a destination row
   uint32_t cols[3];     // columns per segment; 0 past the last

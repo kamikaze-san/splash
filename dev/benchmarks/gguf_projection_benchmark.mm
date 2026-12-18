@@ -361,8 +361,9 @@ int main(int argc, char **argv) {
         const LinearWorkload w{{N, K}, rows, epilogue};
         const std::string line = "R" + std::to_string(rows);
         const LinearConfig policy = linear.plan(w, ring.front(), pairGate).configuration();
-        // The column tile at every K split that keeps a group per simdgroup.
-        for (uint32_t splits = 1; rows <= GGUF_COLUMN_ROWS && splits <= LinearConfig::kMaximumSplits &&
+        // The column tile at every K split that keeps a group per simdgroup: at every row count its kernel sets
+        // hold (GGUF_COLUMN_TILE_ROWS), where a plan of more rows runs the register and staged tiles.
+        for (uint32_t splits = 1; rows <= GGUF_COLUMN_TILE_ROWS && splits <= LinearConfig::kMaximumSplits &&
                                   K / 32 >= splits * GGUF_COLUMN_SPLITS;
              splits *= 2) {
           const LinearConfig column{.tile = LinearTile::GgufColumn, .splits = splits,

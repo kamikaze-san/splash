@@ -107,7 +107,8 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, HyperL
 // and 64-input group into the scratch table, against the weights' exact codes
 // (kernels/prefill/gguf_prefill_int8.metal); not exact, unsplit, the prefill
 // tile's storage rows.
-// GgufColumn: a plan of at most GGUF_COLUMN_ROWS rows as a GEMV in registers,
+// GgufColumn: a plan of the device's column rows at most (GGUF_COLUMN_TILE_ROWS
+// the kernels hold) as a GEMV in registers,
 // each lane one column, reading those rows alone
 // (kernels/decode/linear_gguf_column.metal), split across threadgroups where
 // its grid leaves cores short (ColumnLaw), a gate/up pair of one format in one

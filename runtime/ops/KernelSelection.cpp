@@ -219,7 +219,7 @@ bool sixteenRowLane(const ProjectionCalibration &p, uint64_t tiles, uint32_t bit
 // or two passes for a pair the one-pass tile holds), its walks spread from
 // spreadFromCores, and a plan of one table tile unsplit on the 16-row tile
 // where sixteenRowLane takes it, a pair's only where both its tensors' own
-// plans take it (a tensor's own plan of at most GGUF_COLUMN_ROWS rows runs
+// plans take it (a tensor's own plan of the column tile's rows at most runs
 // the column tile).
 LinearConfig stagedProjection(const KernelCalibration &calibration, StepKind step, LinearWorkload w,
                               const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
@@ -264,13 +264,16 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const uint32_t cores = calibration.cores;
   if (w.rows > decodeTileRows(p, step)) return {.tile = LinearTile::GgufPrefill};
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
-  // A plan of at most GGUF_COLUMN_ROWS rows runs the column tile, which reads
-  // them alone, a gate/up pair of one format in one pass: the staged and
-  // register tiles compute every row of their tiles. A [2048 x 6144] af4g64
+  // A plan of the device's column rows at most (GGUF_COLUMN_TILE_ROWS the kernels hold) runs the column tile,
+  // which reads the live rows alone, a gate/up pair of one format in one pass: the staged and register tiles
+  // compute every row of their tiles. Apple9's register tile, fixed at its eight-row table tile's cost a
+  // weight byte, gives up its three-row plans to the column tile; at four rows its simdgroup matrix chain
+  // wins (ProjectionCalibration::columnMaximumRows's note). A [2048 x 6144] af4g64
   // projection at one row takes 18.4 us on it, 28 us on the staged tile (M5
   // Max). Its one gate/up form is the pair in one pass. It splits K by
   // columnSplits over its threadgroups of GGUF_COLUMN_COLUMNS columns.
-  if (w.rows <= GGUF_COLUMN_ROWS && w.epilogue != LinearEpilogue::UpWithGate && (!gateUp || unit.oneFormat))
+  if (w.rows <= std::min(p.columnMaximumRows, uint32_t{GGUF_COLUMN_TILE_ROWS}) &&
+      w.epilogue != LinearEpilogue::UpWithGate && (!gateUp || unit.oneFormat))
     return {.tile = LinearTile::GgufColumn,
             .splits = columnSplits(p.columnSplits, n, k, unit.weightBits16, cores),
             .oneGateUpPass = gateUp};

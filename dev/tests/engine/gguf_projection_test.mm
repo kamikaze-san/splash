@@ -648,16 +648,21 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile, bo
           (staged ? " (one lane on the 16-row tile too)" : "") + ", fp32 plain outputs rounding to bf16's");
 }
 
-// A decode step of one or two live rows on the column tile, which the device's policy picks for it: single tensors
+// A decode step of up to GGUF_COLUMN_TILE_ROWS live rows on the column tile: the rows the device's policy picks for
+// it (one or two, three on Apple9) and, past them, the tile's kernels of more rows, a plan's live rows on the set
+// that holds them. Single tensors
 // [512, K] in every format, and a fused projection of three formats ([512 | 256 | 256, K], each format with the two
 // after it), at K 2048 and 2304 (a split of K whose parts end inside a meta unit), plain, residual, one-pass gate/up
 // (both tensors in one format), the hyper-connection low step and the fp32 plain destination, on dense and sparse
 // inputs: every output within fp64 on the staged tiles' half weights, and the rows past the live ones neither read
-// (they hold NaN) nor written. Each plan runs at the policy's K splits and at every split of whole groups per simdgroup
+// (they hold NaN) nor written. Each plan runs at the policy's K splits (the tile's unsplit plan where the policy
+// sends its rows to another tile) and at every split of whole groups per simdgroup
 // (the counters reset, the partials' rows each within fp64), whatever the device's cores.
 void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<uint32_t> &inputs = {2048u, 2304u},
                 const std::vector<Fmt> &formats = tileFormats(LinearTile::GgufStaged)) {
   constexpr uint32_t N = 512, columns = N + kPadding;
+  const uint32_t policyRows =
+      std::min(linear.calibration().projection.columnMaximumRows, uint32_t{GGUF_COLUMN_TILE_ROWS});
   const auto rowsUnwritten = [](const Outcome &out, uint32_t live, uint32_t width, const std::string &label) {
     for (uint64_t i = uint64_t{live} * width; i < out.output.size(); ++i)
       if (out.output[i] != kUnwritten) return fail(label + ": writes a row past the live ones");
@@ -669,11 +674,11 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
       const Tensor w = tensor(backend, f, N, K), g = tensor(backend, f, N, K);
       const Projection up = projection({&w}, columns), gate = projection({&g}, columns);
       for (const Inputs inputs : {Inputs::Dense, Inputs::Sparse}) {
-        const std::vector<float> x = activations(inputs, GGUF_COLUMN_ROWS, K);
-        const std::vector<float> residual = residuals(GGUF_COLUMN_ROWS, columns);
-        const std::vector<Dot> dots = products({&w}, columns, x, GGUF_COLUMN_ROWS);
-        const std::vector<Dot> gateDots = products({&g}, columns, x, GGUF_COLUMN_ROWS);
-        for (uint32_t live = 1; live <= GGUF_COLUMN_ROWS; ++live)
+        const std::vector<float> x = activations(inputs, GGUF_COLUMN_TILE_ROWS, K);
+        const std::vector<float> residual = residuals(GGUF_COLUMN_TILE_ROWS, columns);
+        const std::vector<Dot> dots = products({&w}, columns, x, GGUF_COLUMN_TILE_ROWS);
+        const std::vector<Dot> gateDots = products({&g}, columns, x, GGUF_COLUMN_TILE_ROWS);
+        for (uint32_t live = 1; live <= GGUF_COLUMN_TILE_ROWS; ++live)
           for (const LinearEpilogue epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp,
                                                 LinearEpilogue::HyperLow}) {
             const std::string label = std::string(fmtName(f)) + " K=" + std::to_string(K) +
@@ -681,19 +686,35 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
                                       " live=" + std::to_string(live);
             const LinearWorkload wl{{columns, K}, live, epilogue};
             const Projection *gated = epilogue == LinearEpilogue::GateUp ? &gate : nullptr;
-            const LinearPlan policy = linear.plan(wl, up, gated);
-            if (policy.configuration().tile != LinearTile::GgufColumn) {
-              fail(label + ": the policy does not run the column tile");
+            // The policy's plan where its tiles hold the epilogue's live rows (its plans of a hyper-connection low
+            // step past the column tile's rows have no tile at all, which is the plan's own rule); the tile's
+            // unsplit plan of the live rows where they send it to another tile.
+            bool planned = false;
+            LinearConfig plannedConfig{};
+            try {
+              const LinearPlan policy = linear.plan(wl, up, gated);
+              plannedConfig = policy.configuration();
+              planned = plannedConfig.tile == LinearTile::GgufColumn;
+            } catch (const std::invalid_argument &) {
+              planned = false;
+            }
+            if ((live <= policyRows) != planned) {
+              fail(label + (planned ? ": the policy runs the column tile past its rows"
+                                    : ": the policy does not run the column tile"));
               continue;
             }
+            // The policy's plan where it runs the tile, else the tile's own unsplit plan of the live rows.
+            const LinearConfig base = planned ? plannedConfig
+                                              : LinearConfig{.tile = LinearTile::GgufColumn,
+                                                             .oneGateUpPass = gated != nullptr};
             const std::vector<uint16_t> rows = storageRows(x, K, live, kLaneRows);
             const std::vector<uint16_t> residualRows = storageRows(residual, columns, live, kLaneRows);
-            // The policy's plan, then each other split of whole groups per simdgroup.
-            std::vector<uint32_t> splits{policy.configuration().splits};
+            // The plan's split, then each other split of whole groups per simdgroup.
+            std::vector<uint32_t> splits{base.splits};
             for (uint32_t s = 1; K / 32 >= s * GGUF_COLUMN_SPLITS && s <= LinearConfig::kMaximumSplits; s *= 2)
               if (s != splits.front()) splits.push_back(s);
             for (const uint32_t s : splits) {
-              LinearConfig config = policy.configuration();
+              LinearConfig config = base;
               config.splits = s;
               const LinearPlan plan = Linear::plan(wl, config, FloatOutput::BFloat16);
               const std::string at = label + " S=" + std::to_string(s);
@@ -731,14 +752,21 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
       const Tensor b = tensor(backend, f1, 256, K), c = tensor(backend, f2, 256, K);
       const std::vector<const Tensor *> parts{&w, &b, &c};
       const Projection fused = projection(parts, N + 512 + kPadding);
-      const std::vector<float> x = activations(Inputs::Dense, GGUF_COLUMN_ROWS, K);
-      const std::vector<Dot> dots = products(parts, fused.outputSize, x, GGUF_COLUMN_ROWS);
-      for (uint32_t live = 1; live <= GGUF_COLUMN_ROWS; ++live)
+      const std::vector<float> x = activations(Inputs::Dense, GGUF_COLUMN_TILE_ROWS, K);
+      const std::vector<Dot> dots = products(parts, fused.outputSize, x, GGUF_COLUMN_TILE_ROWS);
+      for (uint32_t live = 1; live <= GGUF_COLUMN_TILE_ROWS; ++live)
         for (const uint32_t splits : {0u, 2u}) {
         // The policy's plan (0), and two K partitions where K holds a group per simdgroup of each.
         if (splits && K / 32 < splits * GGUF_COLUMN_SPLITS) continue;
         const LinearWorkload wl{{fused.outputSize, K}, live, LinearEpilogue::None};
-        LinearConfig config = linear.plan(wl, fused).configuration();
+        const LinearPlan policy = linear.plan(wl, fused);
+        const bool planned = policy.configuration().tile == LinearTile::GgufColumn;
+        if ((live <= policyRows) != planned) {
+          fail("fused live=" + std::to_string(live) + (planned ? ": the policy runs the column tile past its rows"
+                                                               : ": the policy does not run the column tile"));
+          continue;
+        }
+        LinearConfig config = planned ? policy.configuration() : LinearConfig{.tile = LinearTile::GgufColumn};
         if (splits) config.splits = splits;
         const std::vector<uint16_t> rows = storageRows(x, K, live, kLaneRows);
         const std::string label = std::string(fmtName(f)) + "|" + fmtName(f1) + "|" + fmtName(f2) + " K=" +
@@ -767,7 +795,7 @@ void columnTile(MetalBackend &backend, const Linear &linear, const std::vector<u
   std::string widths;
   for (const uint32_t K : inputs) widths += (widths.empty() ? "" : ", ") + std::to_string(K);
   section("column decode: " + coveredCount(formats) + " formats and fused triples, K " + widths +
-          ", one and two live rows at every K split, plain/residual/gate-up/hyper-low and fp32 plain within fp64, "
+          ", one to eight live rows at every K split, plain/residual/gate-up/hyper-low and fp32 plain within fp64, "
           "fused segments equal to each one's projection at its splits, rows past the live ones unread and "
           "unwritten");
 }
