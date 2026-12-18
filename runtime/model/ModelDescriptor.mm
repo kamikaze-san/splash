@@ -1487,6 +1487,25 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
   return model;
 }
 
+// `model` with its target looped as `looped` (a family's withLoop: the KV
+// and state of every layer application, and the draft reading the last
+// pass's rows of each layer it reads), and a source identity of its loop
+// adapter's files too, so neither the base model nor another adapter reuses
+// its cached prefixes. withLoopAdapter and withLoopResAdapter end with it;
+// each names its own adapter's folder after it.
+template <class Layout>
+[[nodiscard]] ModelDescriptor withLoopedTarget(ModelDescriptor model, const Layout &looped,
+                                                const std::string &manifestDigest,
+                                                const std::string &weightsDigest) {
+  for (uint32_t index = 0; index < model.draft.targetLayerCount; ++index)
+    model.draft.targetLayers[index] = looped.loop().lastApplication(model.draft.targetLayers[index]);
+  model.target = looped;
+  model.targetKvLayout = looped.kvLayout();
+  model.stateLayout.target = looped.gdnStateLayout();
+  model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest);
+  return model;
+}
+
 ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);
@@ -1525,13 +1544,7 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
                                   ": whole periods of its attention layers after its PLE layer, its mixers inside, "
                                   "at least two passes");
     const Qwen4ExpLayout looped = target->withLoop(first, end, passes, mixers);
-    // The draft reads each layer's last pass, whose rows the layers after it read.
-    for (uint32_t index = 0; index < model.draft.targetLayerCount; ++index)
-      model.draft.targetLayers[index] = looped.loop().lastApplication(model.draft.targetLayers[index]);
-    model.target = looped;
-    model.targetKvLayout = looped.kvLayout();
-    model.stateLayout.target = looped.gdnStateLayout();
-    model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest);
+    model = withLoopedTarget(std::move(model), looped, manifestDigest, weightsDigest);
     model.loopAdapter = adapter;
     if (!model.valid()) throw std::invalid_argument("the looped model is invalid");
     return model;
@@ -1606,13 +1619,7 @@ ModelDescriptor withLoopResAdapter(ModelDescriptor model, const std::filesystem:
         kvPolicy && requireString(manifest, @"kv_policy", "loopres adapter kv_policy") != "a_full")
       throw std::invalid_argument("the loopres adapter's kv_policy must be a_full");
     const Qwen3_8Layout looped = target->withLoop(first, end, passes, rank, heads);
-    // The draft reads each layer's last pass, whose rows the layers after it read.
-    for (uint32_t index = 0; index < model.draft.targetLayerCount; ++index)
-      model.draft.targetLayers[index] = looped.loop().lastApplication(model.draft.targetLayers[index]);
-    model.target = looped;
-    model.targetKvLayout = looped.kvLayout();
-    model.stateLayout.target = looped.gdnStateLayout();
-    model.sourceIdentity = weightDigest(model.sourceIdentity + "\n" + manifestDigest + "\n" + weightsDigest);
+    model = withLoopedTarget(std::move(model), looped, manifestDigest, weightsDigest);
     model.loopResAdapter = adapter;
     if (!model.valid()) throw std::invalid_argument("the looped model is invalid");
     return model;
